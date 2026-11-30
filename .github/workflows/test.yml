@@ -20,12 +20,18 @@ jobs:
           - "stable"
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
+
+      - name: Install Aqua tools
+        uses: aquaproj/aqua-installer@611554c6f0137ba41c8dd15aca8bee82504ea461 # v4.1.1
+        with:
+          aqua_version: v2.66.1
+          aqua_opts: "-l"
 
       - name: Verify dependencies
         run: |
@@ -38,15 +44,10 @@ jobs:
           git diff --exit-code go.mod go.sum
 
       - name: Build
-        run: go build ./...
+        run: task build
 
       - name: Run tests
-        run: go test -v -race -shuffle=on -coverprofile=coverage.out ./...
+        run: task test:race
 
-      - name: Upload coverage
-        if: matrix.go == 'stable'
-        uses: codecov/codecov-action@v5
-        with:
-          files: ./coverage.out
-          fail_ci_if_error: false
-          token: ${{ secrets.CODECOV_TOKEN }}
+      - name: Coverage summary
+        run: go tool cover -func=coverage.out

@@ -14,18 +14,27 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: stable
 
-      - name: Run go vet
-        run: go vet ./...
-
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+      - name: Install Aqua tools
+        uses: aquaproj/aqua-installer@611554c6f0137ba41c8dd15aca8bee82504ea461 # v4.1.1
         with:
-          version: latest
-          args: --timeout 5m
+          aqua_version: v2.66.1
+          aqua_opts: "-l"
+
+      - name: Run go vet
+        run: task vet
+
+      - name: Run golangci-lint
+        run: task lint
+
+      - name: Validate lefthook
+        run: task hooks:validate
+
+      - name: Validate GoReleaser config
+        run: task release:check
