@@ -34,51 +34,83 @@ $ yay -S gosqlapi
 ### go install
 
 ```sh
-# Install gosqlapi for all databases.
-$ go install github.com/elgs/gosqlapi@all
-
-# Install gosqlapi for MySQL and MariaDB - https://github.com/go-sql-driver/mysql
-$ go install github.com/elgs/gosqlapi@mysql
-
-# Install gosqlapi for PostgreSQL - https://github.com/lib/pq
-$ go install github.com/elgs/gosqlapi@postgres
-
-# Install gosqlapi for PostgreSQL - https://github.com/jackc/pgx
-$ go install github.com/elgs/gosqlapi@pgx
-
-# Install gosqlapi for Oracle - https://github.com/sijms/go-ora
-$ go install github.com/elgs/gosqlapi@oracle
-
-# Install gosqlapi for Microsoft SQL Server - https://github.com/microsoft/go-mssqldb
-$ go install github.com/elgs/gosqlapi@sqlserver
-
-# Install gosqlapi for SQLite - https://pkg.go.dev/modernc.org/sqlite
-$ go install github.com/elgs/gosqlapi@sqlite
-
-# Install gosqlapi for all databases from the latest commit. Things may break.
-$ go install github.com/elgs/gosqlapi@latest
+# Install gosqlapi for all supported databases.
+$ go install github.com/elgs/gosqlapi/cmd/gosqlapi@latest
 ```
 
 ### Download pre-built binaries
 
-If you don't have Go installed, you can download pre-built binaries from the
-[releases page](https://goweb.az.ht/gosqlapi/build/).
+Pre-built binaries (`linux`, `darwin`, `windows` for `amd64` and `arm64`) are automatically published on the [GitHub Releases](https://github.com/elgs/gosqlapi/releases) page via GoReleaser when a `v*` tag is pushed.
 
 ## Usage
 
-If you have a `gosqlapi.json` file in the current directory:
+`gosqlapi` uses **Fiber v3** for the HTTP/HTTPS server, **Cobra + Viper** for CLI and layered configuration (`JSON`, `YAML`, or `TOML`), and exposes an auto-generated **OpenAPI 3.0.3** specification.
+
+If you have `gosqlapi.json` (or `gosqlapi.yaml` / `gosqlapi.toml`) in the current directory, `$HOME/.gosqlapi`, or `/etc/gosqlapi`:
 
 ```sh
 $ gosqlapi
 ```
 
-or if you don't have `gosqlapi.json` in the current directory:
+Specify a custom config file or override settings with CLI flags or `GOSQLAPI_*` environment variables:
 
 ```sh
-$ gosqlapi -c /path/to/gosqlapi.json
+$ gosqlapi -c /path/to/gosqlapi.yaml --http-addr 0.0.0.0:8080 --log-level debug
+$ GOSQLAPI_WEB_HTTP_ADDR=0.0.0.0:8080 gosqlapi
+```
+
+### CLI Subcommands
+
+```sh
+# Validate configuration and SQL identifiers
+$ gosqlapi validate -c gosqlapi.json
+
+# Print the generated OpenAPI 3.0.3 specification (json or yaml)
+$ gosqlapi openapi -c gosqlapi.json --format json
+$ gosqlapi openapi -c gosqlapi.json --format yaml
+
+# Print build version information
+$ gosqlapi version
+```
+
+### OpenAPI Specification & Swagger UI
+
+When `web.openapi.enabled` is `true` (the default), `gosqlapi` dynamically generates and serves the OpenAPI 3.0.3 specification for all configured tables (with best-effort live column type introspection) and pre-defined SQL scripts (extracting `?param?` inputs and `-- @label:` outputs):
+
+- `GET /openapi.json` — OpenAPI 3.0.3 JSON specification
+- `GET /openapi.yaml` — OpenAPI 3.0.3 YAML specification
+- `GET /docs` — Embedded Swagger UI
+- `GET /healthz` — Service health check endpoint
+
+You can customize these paths and metadata in your configuration under `web.openapi`:
+
+```yaml
+web:
+  http_addr: "127.0.0.1:8080"
+  read_timeout: 30s
+  write_timeout: 30s
+  idle_timeout: 120s
+  body_limit: 10485760
+  openapi:
+    enabled: true
+    title: "gosqlapi"
+    description: "Auto-generated REST API from SQL databases"
+    spec_path: "/openapi.json"
+    yaml_path: "/openapi.yaml"
+    docs_path: "/docs"
+log:
+  level: "info"
+  format: "text"
 ```
 
 ## Change Log
+
+### v2 (Fiber v3 + Viper + OpenAPI)
+
+- Migrated HTTP server to **Fiber v3** with structured `log/slog` request logging, panic recovery, CORS, custom headers, and graceful shutdown.
+- Migrated configuration and CLI to **Cobra + Viper** (JSON/YAML/TOML config files, `GOSQLAPI_*` environment variables, CLI flag overrides).
+- Added dynamic **OpenAPI 3.0.3** spec generation (`/openapi.json`, `/openapi.yaml`, `/docs`, and `gosqlapi openapi`) with best-effort live table schema introspection and SQL script parameter discovery.
+- Reorganized codebase into `cmd/gosqlapi/` and `internal/` packages with GitHub Actions CI (`test`, `lint`, `security`, `release` via GoReleaser) and Dependabot.
 
 ### Version 43
 
