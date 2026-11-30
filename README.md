@@ -1,92 +1,109 @@
 # gosqlapi
 
-Turns any SQL database into a RESTful API. Currently supports MySQL, MariaDB,
-PostgreSQL, Oracle, Microsoft SQL Server and SQLite.
+Turns any SQL database into a RESTful API with auto-generated OpenAPI documentation. Currently supports MySQL, MariaDB, PostgreSQL, Oracle, Microsoft SQL Server, and SQLite.
 
-The intention of `gosqlapi` is not to replace a full-fledged backend server, but
-to provide a quick and easy way to expose any SQL databases as a RESTful API
-without writing any server code, except for only SQL scripts.
+> **Fork Notice:** This repository (`https://github.com/DO3B/gosqlapi`) is a modernized fork of [elgs/gosqlapi](https://github.com/elgs/gosqlapi).
+>
+> **What changed in this fork:**
+> - Migrated the HTTP/HTTPS server from `net/http` to **Fiber v3** with structured `log/slog` logging, panic recovery, CORS, custom headers, and graceful shutdown.
+> - Migrated configuration and CLI to **Cobra + Viper** (`JSON`, `YAML`, and `TOML` config files, `GOSQLAPI_*` environment variable overrides, CLI flags, and subcommands).
+> - Added dynamic **OpenAPI 3.0.3** specification generation (`/openapi.json`, `/openapi.yaml`), embedded **Swagger UI** (`/docs`), `/healthz`, and `gosqlapi openapi`.
+> - Restructured the codebase into `cmd/` and `internal/` packages following `samber/cc-skills-golang` conventions.
+> - Added **aqua**, **Task** (`Taskfile.yml`), **lefthook** (`lefthook.yml`), **golangci-lint v2**, **GoReleaser v2**, **GitHub Actions** (`test`, `lint`, `security`, `release`), and **Dependabot**.
+
+The intention of `gosqlapi` is not to replace a full-fledged backend server, but to provide a quick and easy way to expose SQL databases as a RESTful API without writing server code — only configuration and SQL scripts.
 
 ## Installation
 
-Install `gosqlapi` with one of the following commands, depending on the
-databases you want to use:
-
-### homebrew
-
-```sh
-$ brew install elgs/taps/gosqlapi
-```
-
-or
-
-```sh
-$ brew tap elgs/taps
-$ brew install gosqlapi
-```
-
-### Arch Linux (AUR)
-
-```sh
-$ yay -S gosqlapi
-```
-
-### go install
-
-```sh
-# Install gosqlapi for all supported databases.
-$ go install github.com/elgs/gosqlapi/cmd/gosqlapi@latest
-```
-
 ### Download pre-built binaries
 
-Pre-built binaries (`linux`, `darwin`, `windows` for `amd64` and `arm64`) are automatically published on the [GitHub Releases](https://github.com/elgs/gosqlapi/releases) page via GoReleaser when a `v*` tag is pushed.
+Pre-built static binaries (`linux`, `darwin`, `windows` for `amd64` and `arm64`) are automatically published on the [GitHub Releases](https://github.com/DO3B/gosqlapi/releases) page via GoReleaser whenever a `v*` tag is pushed.
+
+### Build from source
+
+```sh
+$ git clone https://github.com/DO3B/gosqlapi.git
+$ cd gosqlapi
+$ task build
+# or without Task:
+$ CGO_ENABLED=0 go build ./cmd/gosqlapi
+```
+
+Or install directly with Go:
+
+```sh
+$ go install github.com/DO3B/gosqlapi/cmd/gosqlapi@latest
+```
 
 ## Usage
 
-`gosqlapi` uses **Fiber v3** for the HTTP/HTTPS server, **Cobra + Viper** for CLI and layered configuration (`JSON`, `YAML`, or `TOML`), and exposes an auto-generated **OpenAPI 3.0.3** specification.
+`gosqlapi` uses **Cobra + Viper** for layered configuration resolution with the following precedence (highest to lowest):
 
-If you have `gosqlapi.json` (or `gosqlapi.yaml` / `gosqlapi.toml`) in the current directory, `$HOME/.gosqlapi`, or `/etc/gosqlapi`:
+1. **CLI flags**
+2. **Environment variables** (`GOSQLAPI_*`, e.g. `GOSQLAPI_WEB_HTTP_ADDR`, `GOSQLAPI_LOG_LEVEL`, `GOSQLAPI_CACHE_TOKENS`, `GOSQLAPI_DEV_MODE`)
+3. **Config file** (`JSON`, `YAML`, or `TOML`)
+4. **Built-in defaults**
+
+If `-c` / `--config` is omitted, `gosqlapi` searches for `gosqlapi.{json,yaml,yml,toml}` in `.`, `$HOME/.gosqlapi`, and `/etc/gosqlapi`:
 
 ```sh
 $ gosqlapi
 ```
 
-Specify a custom config file or override settings with CLI flags or `GOSQLAPI_*` environment variables:
+Specify a custom config file or override settings via flags or environment variables:
 
 ```sh
-$ gosqlapi -c /path/to/gosqlapi.yaml --http-addr 0.0.0.0:8080 --log-level debug
+$ gosqlapi -c /path/to/gosqlapi.yaml --http-addr 0.0.0.0:8080 --log-level debug --log-format json
 $ GOSQLAPI_WEB_HTTP_ADDR=0.0.0.0:8080 gosqlapi
 ```
 
-### CLI Subcommands
+### CLI Flags & Subcommands
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-c`, `--config` | `""` | Configuration file path (`json`, `yaml`, `toml`) |
+| `--http-addr` | `""` | HTTP listen address (e.g. `127.0.0.1:8080`) |
+| `--https-addr` | `""` | HTTPS listen address (requires `cert_file` and `key_file`) |
+| `--log-level` | `"info"` | Log level (`debug`, `info`, `warn`, `error`) |
+| `--log-format` | `"text"` | Log format (`text`, `json`) |
+| `--openapi-enabled` | `true` | Expose OpenAPI spec and Swagger UI endpoints |
+| `-v`, `--version` | `false` | Print version and exit |
+
+Subcommands:
 
 ```sh
 # Validate configuration and SQL identifiers
 $ gosqlapi validate -c gosqlapi.json
 
-# Print the generated OpenAPI 3.0.3 specification (json or yaml)
+# Generate and print the OpenAPI 3.0.3 specification (json or yaml)
 $ gosqlapi openapi -c gosqlapi.json --format json
 $ gosqlapi openapi -c gosqlapi.json --format yaml
 
-# Print build version information
+# Print build version, commit, and build date
 $ gosqlapi version
 ```
 
 ### OpenAPI Specification & Swagger UI
 
-When `web.openapi.enabled` is `true` (the default), `gosqlapi` dynamically generates and serves the OpenAPI 3.0.3 specification for all configured tables (with best-effort live column type introspection) and pre-defined SQL scripts (extracting `?param?` inputs and `-- @label:` outputs):
+When `web.openapi.enabled` is `true` (the default), `gosqlapi` dynamically generates and serves an OpenAPI 3.0.3 specification for all configured databases, tables, and SQL scripts:
 
 - `GET /openapi.json` — OpenAPI 3.0.3 JSON specification
 - `GET /openapi.yaml` — OpenAPI 3.0.3 YAML specification
 - `GET /docs` — Embedded Swagger UI
 - `GET /healthz` — Service health check endpoint
 
-You can customize these paths and metadata in your configuration under `web.openapi`:
+How the OpenAPI generator discovers your API:
+
+- **Tables**: Generates collection (`GET`, `POST`) and item (`GET`, `PUT`, `DELETE`) operations, `.page_size`/`.offset`/`.order_by`/`.show_total` parameters, and performs best-effort live column type introspection (`SELECT * FROM <table> WHERE 1=0`) to populate property schemas and query filter parameters.
+- **Scripts**: Parses SQL scripts to extract user `?param?` inputs (ignoring internal `!metadata!` parameters) and `-- @label:` exported response properties. Exposes `PATCH /{db}/{script}` and, when no table shares the same object name, `GET /{db}/{script}`.
+- **Security**: Marks private endpoints with `bearerAuth` and omits database URLs, credentials, raw SQL, and configured tokens from the generated spec.
+
+Full `web` and `log` configuration example (YAML):
 
 ```yaml
 web:
   http_addr: "127.0.0.1:8080"
+  cors: true
   read_timeout: 30s
   write_timeout: 30s
   idle_timeout: 120s
@@ -98,6 +115,7 @@ web:
     spec_path: "/openapi.json"
     yaml_path: "/openapi.yaml"
     docs_path: "/docs"
+    server_url: ""
 log:
   level: "info"
   format: "text"
@@ -105,14 +123,15 @@ log:
 
 ## Change Log
 
-### v2 (Fiber v3 + Viper + OpenAPI)
+### Fork v2 (Fiber v3 + Viper + OpenAPI)
 
-- Migrated HTTP server to **Fiber v3** with structured `log/slog` request logging, panic recovery, CORS, custom headers, and graceful shutdown.
-- Migrated configuration and CLI to **Cobra + Viper** (JSON/YAML/TOML config files, `GOSQLAPI_*` environment variables, CLI flag overrides).
-- Added dynamic **OpenAPI 3.0.3** spec generation (`/openapi.json`, `/openapi.yaml`, `/docs`, and `gosqlapi openapi`) with best-effort live table schema introspection and SQL script parameter discovery.
-- Reorganized codebase into `cmd/gosqlapi/` and `internal/` packages with GitHub Actions CI (`test`, `lint`, `security`, `release` via GoReleaser) and Dependabot.
+- Migrated HTTP server to **Fiber v3** with structured `log/slog` request logging, panic recovery, CORS, custom headers, `/healthz`, and graceful shutdown.
+- Migrated configuration and CLI to **Cobra + Viper** (`JSON`/`YAML`/`TOML` config files, `GOSQLAPI_*` env vars, CLI flag overrides, `validate`/`openapi`/`version` subcommands).
+- Added dynamic **OpenAPI 3.0.3** spec generation (`/openapi.json`, `/openapi.yaml`, `/docs`, and `gosqlapi openapi`) with best-effort live table schema introspection and SQL script parameter/label extraction.
+- Reorganized codebase into `cmd/gosqlapi/` and `internal/` packages following `samber/cc-skills-golang` conventions.
+- Added `aqua.yaml`, `Taskfile.yml`, `lefthook.yml`, `.golangci.yml`, `.goreleaser.yml`, `.github/dependabot.yml`, and GitHub Actions (`test`, `lint`, `security`, `release`).
 
-### Version 43
+### Upstream Version 43
 
 Previously HTTP PATCH method was used to execute pre-defined SQL queries. Now
 HTTP GET method can be used to execute pre-defined SQL queries, if the script
@@ -308,7 +327,7 @@ You can use the following parameters:
 - `.show_total`: show the total number of records
 
 You can give a table a default `page_size`, `order_by`, `show_total` and
-`exported_columns` by setting `page_size` and `order_by` in `gosqlapi.json`:
+`exported_columns` by setting them in `gosqlapi.json`:
 
 ```json
 {
@@ -327,7 +346,7 @@ You can give a table a default `page_size`, `order_by`, `show_total` and
 }
 ```
 
-if `exported_columns` is not set or is empty, all columns will be exported.
+If `exported_columns` is not set or is empty, all columns will be exported.
 
 ### Passing SQL `NULL` from URL parameters
 
@@ -358,12 +377,15 @@ a table has `public_write` set to true, it can be written by public users.
 
 When a script or table is set to not be accessible by public users, an auth
 token is required to access the script or table. The client should send the auth
-token back to the server in the `Authorization` header. The server will verify
-the auth token and return an error if the auth token is invalid.
+token back to the server in the `Authorization` header (either `Bearer <token>` or raw `<token>`).
+The server verifies the token using constant-time comparison for static tokens and returns
+`401 Unauthorized` if access is denied.
 
 ### Simple Tokens
 
-Simple tokens are configured in `gosqlapi.json`:
+Simple tokens are configured in `gosqlapi.json` (or YAML/TOML):
+
+> **Note:** Viper lowercases map keys when loading configuration files. Always use lowercase (such as hex digests) for static token keys in `tokens`. Managed tokens stored in a SQL database preserve exact casing.
 
 ```json
 {
@@ -406,21 +428,20 @@ You can use `*` to match all databases or all target objects:
         "target_objects": ["*"],
         "read_private": true,
         "write_private": true,
-        "exec_private": true
+        "exec_private": true,
+        "allowed_origins": ["*"]
       }
     ]
   }
 }
 ```
 
-This token will have super power.
-
 ### Managed Tokens
 
 #### Token Table
 
 Managed tokens are stored in the database. The table and database that will
-store managed tokens are configured as `managed_tokens` in `gosqlapi.json`.
+store managed tokens are configured as `managed_tokens` in `gosqlapi.json`:
 
 ```json
 {
@@ -440,22 +461,16 @@ CREATE TABLE IF NOT EXISTS `TOKENS` (
   `TOKEN` VARCHAR(255) NOT NULL,              -- required, auth token
   `TARGET_DATABASE` VARCHAR(255) NOT NULL,    -- required, target database
   `TARGET_OBJECTS` TEXT NOT NULL,             -- required, target objects, separated by whitespace
-  `READ_PRIVATE` INT NOT NULL DEFAULT 0 ,     -- required, 1: read, 0: no read
-  `WRITE_PRIVATE` INT NOT NULL DEFAULT 0 ,    -- required, 1: write, 0: no write
-  `EXEC_PRIVATE` INT NOT NULL DEFAULT 0 ,     -- required, 1: exec, 0: no exec
+  `READ_PRIVATE` INT NOT NULL DEFAULT 0,      -- required, 1: read, 0: no read
+  `WRITE_PRIVATE` INT NOT NULL DEFAULT 0,     -- required, 1: write, 0: no write
+  `EXEC_PRIVATE` INT NOT NULL DEFAULT 0,      -- required, 1: exec, 0: no exec
   `ALLOWED_ORIGINS` TEXT NOT NULL,            -- required, allowed origins or referers, separated by whitespace
   CONSTRAINT `PRIMARY` PRIMARY KEY (`ID`)
 );
-create INDEX TOKEN_INDEX ON TOKENS (TOKEN);
+CREATE INDEX TOKEN_INDEX ON TOKENS (TOKEN);
 ```
 
-Please feel free to change the ID to a different type, such as `INT`, or add
-more columns to the table. The only requirement is that the table should have
-the required columns listed above. Also consider adding an index to the `TOKEN`
-column.
-
-When `managed_tokens` is configured in `gosqlapi.json`, the `tokens` in
-`gosqlapi.json` will be ignored.
+When `managed_tokens` is configured, static `tokens` in the config file are ignored.
 
 If you already have a table that stores managed tokens, you can map the fields
 in that token table as follows:
@@ -476,13 +491,10 @@ in that token table as follows:
 }
 ```
 
-For example, if your token table has the field `AUTH_TOKEN` instead of `TOKEN`,
-you can use the configuration above to map the field `AUTH_TOKEN` to `TOKEN`.
-
 #### Token Query
 
-Instead of specifying the `table_name`, you can use a `query` in the config. The
-`query` should return the same columns as the token table.
+Instead of specifying `table_name`, you can use a `query` in the config. The
+`query` should return the same columns as the token table:
 
 ```json
 {
@@ -493,8 +505,7 @@ Instead of specifying the `table_name`, you can use a `query` in the config. The
 }
 ```
 
-The placeholder will be replaced with the auth token. If the `query` is getting
-too long, you can use a separate file to store the query.
+If the query is long, you can store it in a separate file:
 
 ```json
 {
@@ -507,9 +518,8 @@ too long, you can use a separate file to store the query.
 
 #### Cache Managed Tokens
 
-In production, you may want to cache the managed tokens in memory. To enable
-caching, set `cache_tokens` to `true` in `gosqlapi.json`. This will prevent the
-server from querying the database for tokens for every request.
+In production, you may want to cache managed tokens in memory. To enable
+caching, set `cache_tokens` to `true` (or `GOSQLAPI_CACHE_TOKENS=true`):
 
 ```json
 {
@@ -517,8 +527,7 @@ server from querying the database for tokens for every request.
 }
 ```
 
-When any token is updated, an update to the cache is necessary. To update the
-token cache, send a POST request to `/.clear-tokens` with the following header:
+When a token is updated, clear its cache entry by sending a `POST` request to `/.clear-tokens` with:
 
 ```
 Authorization: Bearer <auth token>
@@ -526,8 +535,7 @@ Authorization: Bearer <auth token>
 
 ## Pre-defined SQL Queries
 
-There are a few things to note when defining a pre-defined SQL query in a
-script:
+There are a few things to note when defining a pre-defined SQL query in a script:
 
 ```sql
 drop TABLE IF EXISTS TEST_TABLE;
@@ -544,65 +552,41 @@ insert INTO TEST_TABLE (ID, NAME) VALUES (3, 'Gamma');
 SELECT * FROM TEST_TABLE WHERE ID > ?low? AND ID < ?high?;
 ```
 
-1. You can define multiple SQL statements in a single script. The statements
-   will be executed in the order they appear in the script. The script will be
-   executed in a transaction. If any statement fails, the transaction will be
-   rolled back, and if all statements succeed, the transaction will be
-   committed. Statements in the script are separated by `;`.
-2. The results of the statements that start with an uppercase letter will be
-   returned to the client. The results of the statements that start with a
-   lowercase letter will not be returned to the client.
-3. You can label a statement with `-- @label: label_name`. The `label_name` will
-   be the key of the result in the returned JSON object.
-4. You can use `?param_name?` to define a parameter. The `param_name` will be
-   the key of the parameter in the JSON object sent to the server.
+1. You can define multiple SQL statements in a single script, separated by `;`. All statements execute inside a single transaction — if any fails, the transaction rolls back.
+2. Statements starting with an **uppercase** letter export their results to the JSON response; statements starting with a **lowercase** letter do not.
+3. Label a statement with `-- @label: label_name` to set its key in the returned JSON object.
+4. Use `?param_name?` to bind parameters from JSON body fields or query parameters.
 
 ### Inline scripts
 
-You have the option to define a script inline in the `gosqlapi.json` file. This
-is useful when you want to define a script that is short or you don't want to
-create a separate file for the script. The script can be defined in the
-`gosqlapi.json` file as follows:
+You can define a script inline in the config file:
 
 ```json
 {
   "scripts": {
     "init": {
       "database": "test_db",
-      "sql": "drop TABLE IF EXISTS TEST_TABLE; create TABLE IF NOT EXISTS TEST_TABLE( ID INTEGER NOT NULL PRIMARY KEY, NAME TEXT ); insert INTO TEST_TABLE (ID, NAME) VALUES (1, 'Alpha'); insert INTO TEST_TABLE (ID, NAME) VALUES (2, 'Beta'); insert INTO TEST_TABLE (ID, NAME) VALUES (3, 'Gamma'); -- @label: data \n SELECT * FROM TEST_TABLE WHERE ID > ?low? AND ID < ?high?;"
+      "sql": "drop TABLE IF EXISTS TEST_TABLE; create TABLE IF NOT EXISTS TEST_TABLE( ID INTEGER NOT NULL PRIMARY KEY, NAME TEXT ); insert INTO TEST_TABLE (ID, NAME) VALUES (1, 'Alpha'); -- @label: data \n SELECT * FROM TEST_TABLE WHERE ID > ?low? AND ID < ?high?;"
     }
   }
 }
 ```
 
-When both `sql` and `path` are defined, `path` will be used, and `sql` will be
-ignored.
+When both `sql` and `path` are defined, `path` takes precedence.
 
 ### Edit scripts in dev mode
 
-When the server is running in dev mode, the server will not cache the scripts
-and will reload the scripts every time a request is made. This is useful when
-you are editing the scripts so that you don't have to restart the server every
-time you make a change. To run the server in dev mode, set the `env` environment
-variable to `dev` when starting the server:
+When running in dev mode (`"dev_mode": true`, `GOSQLAPI_DEV_MODE=true`, or legacy `env=dev`), `gosqlapi` reloads file-backed (`path`) scripts on every request without restarting:
 
 ```sh
-$ env=dev gosqlapi
+$ GOSQLAPI_DEV_MODE=true gosqlapi
 ```
 
-`dev` mode is only effective for scripts defined in `gosqlapi.json` by `path`.
-For scripts defined in `gosqlapi.json` by `sql`, `dev` mode will not be
-effective.
-
-Do not use dev mode in production, as it will read the scripts from the disk
-every time a request is made.
+Do not use dev mode in production, as it reads script files from disk on every request.
 
 ## Request Metadata in Pre-defined SQL Queries
 
-You can access the request metadata in pre-defined SQL queries. The request
-metadata includes the request method, the request path, the request query
-string, and the request headers. The request metadata can be accessed in the
-pre-defined SQL queries as follows:
+You can bind request metadata in pre-defined SQL queries using `!name!` markers (case-insensitive, bound as SQL parameters just like `?name?`):
 
 ```sql
 SELECT
@@ -617,14 +601,9 @@ SELECT
 !AUThorization! as "AUTHORIZATION";
 ```
 
-The request metadata parameters are case-insensitive. The request metadata
-parameters are surrounded by `!` characters. Each `!name!` is bound to the
-query as an SQL parameter, exactly like `?name?`, so the value is never
-spliced into the SQL text.
-
 ## Database Configuration
 
-### SQLite
+### SQLite (pure-Go `modernc.org/sqlite`, no CGO required)
 
 ```json
 {
@@ -636,8 +615,6 @@ spliced into the SQL text.
   }
 }
 ```
-
-https://pkg.go.dev/modernc.org/sqlite
 
 ### MySQL and MariaDB
 
@@ -652,9 +629,7 @@ https://pkg.go.dev/modernc.org/sqlite
 }
 ```
 
-https://github.com/go-sql-driver/mysql
-
-### PostgreSQL (pq or pgx)
+### PostgreSQL (`pq` or `pgx`)
 
 ```json
 {
@@ -667,8 +642,6 @@ https://github.com/go-sql-driver/mysql
 }
 ```
 
-https://github.com/lib/pq
-
 ```json
 {
   "databases": {
@@ -679,8 +652,6 @@ https://github.com/lib/pq
   }
 }
 ```
-
-https://github.com/jackc/pgx
 
 ### Microsoft SQL Server
 
@@ -694,8 +665,6 @@ https://github.com/jackc/pgx
   }
 }
 ```
-
-https://github.com/microsoft/go-mssqldb
 
 ### Oracle
 
@@ -723,13 +692,9 @@ https://github.com/microsoft/go-mssqldb
 }
 ```
 
-https://github.com/sijms/go-ora
-
 ### Store passwords in environment variables
 
-If you don't want to expose the database password in the `gosqlapi.json` file,
-you can store the password in an environment variable and reference the
-environment variable in the `gosqlapi.json` file with `env:`. For example:
+Reference environment variables in `type` or `url` with the `env:` prefix:
 
 ```json
 {
@@ -742,16 +707,11 @@ environment variable in the `gosqlapi.json` file with `env:`. For example:
 }
 ```
 
-The environment variables `db_type` and `db_url` will be used to configure the
-database.
-
 ```sh
 $ db_type=sqlite db_url=./test_db.sqlite3 gosqlapi
 ```
 
 ## HTTPS
-
-Here is an example of how to configure HTTPS:
 
 ```json
 {
@@ -767,9 +727,6 @@ Here is an example of how to configure HTTPS:
 
 ## Custom HTTP Headers
 
-You can add custom HTTP headers to the response. For example, you can add the
-following to the `gosqlapi.json` file:
-
 ```json
 {
   "web": {
@@ -782,67 +739,85 @@ following to the `gosqlapi.json` file:
 }
 ```
 
+## Project Layout & Development
+
+```text
+.
+├── cmd/gosqlapi/           # Minimal Cobra CLI entrypoint
+├── internal/
+│   ├── auth/               # Static & managed token authorization
+│   ├── config/             # Viper configuration loading & validation
+│   ├── database/           # SQL connection manager, CRUD, script exec, introspection
+│   ├── drivers/            # database/sql driver registrations
+│   ├── openapi/            # OpenAPI 3.0.3 generator & embedded Swagger UI
+│   └── server/             # Fiber v3 HTTP/HTTPS server, middleware & handlers
+├── scripts/                # Sample SQL scripts
+├── tests/                  # Integration database configs
+├── test-dockers/           # Dockerfiles for integration database testing
+├── .github/
+│   ├── codeql/             # CodeQL security-and-quality config
+│   ├── workflows/          # test.yml, lint.yml, security.yml, release.yml
+│   └── dependabot.yml      # Weekly Go module & GitHub Actions updates
+├── .golangci.yml           # golangci-lint v2 configuration
+├── .goreleaser.yml         # GoReleaser v2 multi-platform build & release config
+├── aqua.yaml               # Pinned dev toolchain (task, golangci-lint, goreleaser, lefthook, govulncheck)
+├── lefthook.yml            # Git pre-commit & pre-push hooks
+└── Taskfile.yml            # Task runner recipes
+```
+
+### Toolchain & Task Runner
+
+Development tools are pinned in [aqua.yaml](aqua.yaml) and orchestrated via [Taskfile.yml](Taskfile.yml) and [lefthook.yml](lefthook.yml):
+
+```sh
+# Install pinned CLI tools via aqua
+$ aqua install
+
+# Install git hooks (pre-commit: format, vet, lint; pre-push: test, mod-tidy)
+$ task hooks:install
+
+# Run common development tasks
+$ task fmt             # golangci-lint fmt + go vet
+$ task lint            # golangci-lint run
+$ task test            # go test -v -shuffle=on -count=1 -coverprofile=coverage.out ./...
+$ task test:race       # go test with -race
+$ task test:integration # integration tests (-tags=integration)
+$ task audit           # govulncheck ./...
+$ task check           # vet + lint + test + audit
+$ task build           # build static binary to bin/gosqlapi
+$ task release:check   # validate .goreleaser.yml
+$ task all             # clean + lint + test + build
+```
+
+### CI/CD & Automated Releases
+
+- **Tests** (`.github/workflows/test.yml`): Runs `go mod verify`, `go mod tidy` diff check, `go build`, and `go test -v -race -shuffle=on` across Go `1.27` and `stable`.
+- **Lint** (`.github/workflows/lint.yml`): Runs `go vet` and `golangci-lint` v2.
+- **Security** (`.github/workflows/security.yml`): Runs `govulncheck`, `gosec` (SARIF), and `CodeQL` on pushes, PRs, and weekly schedule.
+- **Releases** (`.github/workflows/release.yml`): On `v*` tag pushes, runs tests and publishes multi-platform archives + `checksums.txt` via GoReleaser.
+- **Dependabot** (`.github/dependabot.yml`): Opens weekly grouped PRs for Go modules and GitHub Actions.
+
 ## Auto start with systemd
 
-Create service unit file `/etc/systemd/system/gosqlapi.service` with the
-following content:
+Create service unit file `/etc/systemd/system/gosqlapi.service` with the following content:
 
-```
+```ini
 [Unit]
 After=network.target
 
 [Service]
 WorkingDirectory=/home/user/gosqlapi/
-ExecStart=/home/user/go/bin/gosqlapi -c /home/user/gosqlapi/gosqlapi.json
+ExecStart=/usr/local/bin/gosqlapi -c /home/user/gosqlapi/gosqlapi.json
 
 [Install]
 WantedBy=default.target
 ```
 
-Enable the service:
-
-```
-$ sudo systemctl enable gosqlapi
-```
-
-Remove the service:
-
-```
-$ sudo systemctl disable gosqlapi
-```
-
-Start the service
-
-```
-$ sudo systemctl start gosqlapi
-```
-
-Stop the service
-
-```
-$ sudo systemctl stop gosqlapi
-```
-
-Check service status
-
 ```sh
+$ sudo systemctl enable gosqlapi
+$ sudo systemctl start gosqlapi
 $ sudo systemctl status gosqlapi
 ```
-
-## Why is mattn/go-sqlite3 removed
-
-Because I cannot get cross compile to work for Windows ARM64. If you have a
-clue, please let me know. Thanks. If you are a macOS or Linux user, you can
-still use mattn/go-sqlite3 by:
-
-```sh
-$ git clone https://github.com/elgs/gosqlapi
-$ cd gosqlapi
-$ git checkout sqlite3
-$ go build
-```
-
-The sqlite driver from `modernc.org/sqlite` is used by default.
 
 ## License
 
