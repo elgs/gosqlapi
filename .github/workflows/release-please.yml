@@ -25,6 +25,7 @@ concurrency:
 jobs:
   release-please:
     name: Release Please
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
