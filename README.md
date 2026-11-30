@@ -9,7 +9,7 @@ Turns any SQL database into a RESTful API with auto-generated OpenAPI documentat
 > - Migrated configuration and CLI to **Cobra + Viper** (`JSON`, `YAML`, and `TOML` config files, `GOSQLAPI_*` environment variable overrides, CLI flags, and subcommands).
 > - Added dynamic **OpenAPI 3.0.3** specification generation (`/openapi.json`, `/openapi.yaml`), embedded **Swagger UI** (`/docs`), `/healthz`, and `gosqlapi openapi`.
 > - Restructured the codebase into `cmd/` and `internal/` packages following `samber/cc-skills-golang` conventions.
-> - Added **aqua**, **Task** (`Taskfile.yml`), **lefthook** (`lefthook.yml`), **golangci-lint v2**, **GoReleaser v2**, **GitHub Actions** (`test`, `lint`, `security`, `release`), and **Dependabot**.
+> - Added **aqua**, **Task** (`Taskfile.yml`), **lefthook** (`lefthook.yml`), **golangci-lint v2**, **GoReleaser v2**, **Release Please**, **GitHub Actions** (`test`, `lint`, `security`, `release`, `release-please`), and **Dependabot**.
 
 The intention of `gosqlapi` is not to replace a full-fledged backend server, but to provide a quick and easy way to expose SQL databases as a RESTful API without writing server code — only configuration and SQL scripts.
 
@@ -756,12 +756,14 @@ $ db_type=sqlite db_url=./test_db.sqlite3 gosqlapi
 ├── test-dockers/           # Dockerfiles for integration database testing
 ├── .github/
 │   ├── codeql/             # CodeQL security-and-quality config
-│   ├── workflows/          # test.yml, lint.yml, security.yml, release.yml
+│   ├── workflows/          # test.yml, lint.yml, security.yml, release.yml, release-please.yml
 │   └── dependabot.yml      # Weekly Go module & GitHub Actions updates
 ├── .golangci.yml           # golangci-lint v2 configuration
 ├── .goreleaser.yml         # GoReleaser v2 multi-platform build & release config
+├── .release-please-manifest.json
 ├── aqua.yaml               # Pinned dev toolchain (task, golangci-lint, goreleaser, lefthook, govulncheck)
 ├── lefthook.yml            # Git pre-commit & pre-push hooks
+├── release-please-config.json
 └── Taskfile.yml            # Task runner recipes
 ```
 
@@ -794,7 +796,8 @@ $ task all             # clean + lint + test + build
 - **Tests** (`.github/workflows/test.yml`): Runs `go mod verify`, `go mod tidy` diff check, `go build`, and `go test -v -race -shuffle=on` across Go `1.27` and `stable`.
 - **Lint** (`.github/workflows/lint.yml`): Runs `go vet` and `golangci-lint` v2.
 - **Security** (`.github/workflows/security.yml`): Runs `govulncheck`, `gosec` (SARIF), and `CodeQL` on pushes, PRs, and weekly schedule.
-- **Releases** (`.github/workflows/release.yml`): On `v*` tag pushes, runs tests and publishes multi-platform archives + `checksums.txt` via GoReleaser.
+- **Release Please** (`.github/workflows/release-please.yml`): Runs after `Tests`, `Lint`, and `Security` complete on `main`/`master`, opening/updating release PRs, `CHANGELOG.md`, and `.release-please-manifest.json` from conventional commits, then triggering `release.yml` when a release is created.
+- **Releases** (`.github/workflows/release.yml`): On `v*` tag pushes or `workflow_call` from Release Please, runs tests and attaches multi-platform archives + `checksums.txt` to the GitHub Release via GoReleaser (`mode: keep-existing`).
 - **Dependabot** (`.github/dependabot.yml`): Opens weekly grouped PRs for Go modules and GitHub Actions.
 
 ## Auto start with systemd

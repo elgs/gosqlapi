@@ -38,6 +38,10 @@ archives:
 checksum:
   name_template: checksums.txt
 
+release:
+  mode: keep-existing
+  replace_existing_artifacts: true
+
 changelog:
   sort: asc
   filters:
