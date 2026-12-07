@@ -9,8 +9,13 @@ import (
 	"sync"
 	"time"
 
+	fiberotel "github.com/gofiber/contrib/v3/otel"
 	"github.com/gofiber/fiber/v3"
 	fiberrecover "github.com/gofiber/fiber/v3/middleware/recover"
+	otelmetric "go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
+	oteltrace "go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/elgs/gosqlapi/internal/auth"
@@ -42,15 +47,51 @@ func WithVersion(version string) Option {
 	}
 }
 
+// WithTracerProvider sets the OpenTelemetry TracerProvider used by HTTP and downstream spans.
+func WithTracerProvider(tp oteltrace.TracerProvider) Option {
+	return func(s *Server) {
+		if tp != nil {
+			s.tracerProvider = tp
+			s.tracerInjected = true
+		}
+	}
+}
+
+// WithMeterProvider sets the OpenTelemetry MeterProvider used by HTTP and database metrics.
+func WithMeterProvider(mp otelmetric.MeterProvider) Option {
+	return func(s *Server) {
+		if mp != nil {
+			s.meterProvider = mp
+			s.meterInjected = true
+		}
+	}
+}
+
+// WithPropagator sets the OpenTelemetry TextMapPropagator used for HTTP trace context propagation.
+func WithPropagator(p propagation.TextMapPropagator) Option {
+	return func(s *Server) {
+		if p != nil {
+			s.propagator = p
+			s.propInjected = true
+		}
+	}
+}
+
 // Server serves SQL tables, scripts, and OpenAPI specs over Fiber v3.
 type Server struct {
-	cfg        *config.Config
-	dbManager  *database.Manager
-	authorizer *auth.Authorizer
-	openapiGen *openapi.Generator
-	scripts    map[string]*database.ScriptState
-	logger     *slog.Logger
-	version    string
+	cfg            *config.Config
+	dbManager      *database.Manager
+	authorizer     *auth.Authorizer
+	openapiGen     *openapi.Generator
+	scripts        map[string]*database.ScriptState
+	logger         *slog.Logger
+	version        string
+	tracerProvider oteltrace.TracerProvider
+	meterProvider  otelmetric.MeterProvider
+	propagator     propagation.TextMapPropagator
+	tracerInjected bool
+	meterInjected  bool
+	propInjected   bool
 
 	httpApp  *fiber.App
 	httpsApp *fiber.App
@@ -74,9 +115,13 @@ func New(cfg *config.Config, opts ...Option) (*Server, error) {
 		opt(s)
 	}
 
-	s.dbManager = database.NewManager(cfg.Databases)
+	s.dbManager = database.NewManager(
+		cfg.Databases,
+		database.WithTracerProvider(s.tracerProvider),
+		database.WithMeterProvider(s.meterProvider),
+	)
 
-	authorizer, err := auth.NewAuthorizer(cfg, s.dbManager)
+	authorizer, err := auth.NewAuthorizer(cfg, s.dbManager, auth.WithTracerProvider(s.tracerProvider))
 	if err != nil {
 		_ = s.dbManager.Close()
 		return nil, fmt.Errorf("initializing authorizer: %w", err)
@@ -94,6 +139,7 @@ func New(cfg *config.Config, opts ...Option) (*Server, error) {
 		cfg,
 		openapi.WithVersion(s.version),
 		openapi.WithIntrospector(s.dbManager),
+		openapi.WithTracerProvider(s.tracerProvider),
 	)
 
 	s.httpApp = s.buildFiberApp()
@@ -117,6 +163,9 @@ func (s *Server) buildFiberApp() *fiber.App {
 	})
 
 	app.Use(fiberrecover.New(fiberrecover.Config{EnableStackTrace: true}))
+	if s.cfg.OTel.Enabled || s.tracerInjected || s.meterInjected || s.propInjected {
+		app.Use(s.otelMiddleware())
+	}
 	app.Use(s.requestLogger())
 	app.Use(s.headersMiddleware())
 	app.Use(s.corsMiddleware())
@@ -137,6 +186,33 @@ func (s *Server) buildFiberApp() *fiber.App {
 	return app
 }
 
+func (s *Server) otelMiddleware() fiber.Handler {
+	var opts []fiberotel.Option
+
+	switch {
+	case s.tracerProvider != nil:
+		opts = append(opts, fiberotel.WithTracerProvider(s.tracerProvider))
+	case s.cfg.OTel.Enabled && !s.cfg.OTel.TracesEnabled:
+		opts = append(opts, fiberotel.WithTracerProvider(tracenoop.NewTracerProvider()))
+	}
+
+	switch {
+	case s.meterProvider != nil:
+		opts = append(opts, fiberotel.WithMeterProvider(s.meterProvider))
+	case s.cfg.OTel.Enabled && !s.cfg.OTel.MetricsEnabled:
+		opts = append(opts, fiberotel.WithoutMetrics(true))
+	}
+
+	if s.propagator != nil {
+		opts = append(opts, fiberotel.WithPropagators(s.propagator))
+	}
+	if s.cfg.OTel.TraceHeader != "" {
+		opts = append(opts, fiberotel.WithTraceResponseHeader(s.cfg.OTel.TraceHeader))
+	}
+
+	return fiberotel.New(opts...)
+}
+
 // Start runs configured HTTP and/or HTTPS listeners until ctx is canceled or a listener fails.
 func (s *Server) Start(ctx context.Context) error {
 	if s.cfg.Web.HTTPAddr == "" && s.cfg.Web.HTTPSAddr == "" {
@@ -147,7 +223,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	if s.cfg.Web.HTTPAddr != "" {
 		addr := s.cfg.Web.HTTPAddr
-		s.logger.Info("listening on HTTP", "addr", addr)
+		s.logger.InfoContext(ctx, "listening on HTTP", "addr", addr)
 		g.Go(func() error {
 			return s.httpApp.Listen(addr, fiber.ListenConfig{
 				DisableStartupMessage: true,
@@ -164,7 +240,7 @@ func (s *Server) Start(ctx context.Context) error {
 		s.httpsApp = httpsApp
 		s.mu.Unlock()
 
-		s.logger.Info("listening on HTTPS", "addr", addr)
+		s.logger.InfoContext(ctx, "listening on HTTPS", "addr", addr)
 		g.Go(func() error {
 			return httpsApp.Listen(addr, fiber.ListenConfig{
 				CertFile:              s.cfg.Web.CertFile,

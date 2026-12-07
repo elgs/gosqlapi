@@ -8,6 +8,7 @@ Turns any SQL database into a RESTful API with auto-generated OpenAPI documentat
 > - Migrated the HTTP/HTTPS server from `net/http` to **Fiber v3** with structured `log/slog` logging, panic recovery, CORS, custom headers, and graceful shutdown.
 > - Migrated configuration and CLI to **Cobra + Viper** (`JSON`, `YAML`, and `TOML` config files, `GOSQLAPI_*` environment variable overrides, CLI flags, and subcommands).
 > - Added dynamic **OpenAPI 3.0.3** specification generation (`/openapi.json`, `/openapi.yaml`), embedded **Swagger UI** (`/docs`), `/healthz`, and `gosqlapi openapi`.
+> - Added **OpenTelemetry** observability (OTLP traces, metrics, logs, Fiber v3 HTTP middleware, database query/pool instrumentation, and `slog` trace correlation).
 > - Restructured the codebase into `cmd/` and `internal/` packages following `samber/cc-skills-golang` conventions.
 > - Added **aqua**, **Task** (`Taskfile.yml`), **lefthook** (`lefthook.yml`), **golangci-lint v2**, **GoReleaser v2**, **Release Please**, **GitHub Actions** (`test`, `lint`, `security`, `release`, `release-please`), and **Dependabot**.
 
@@ -67,6 +68,11 @@ $ GOSQLAPI_WEB_HTTP_ADDR=0.0.0.0:8080 gosqlapi
 | `--log-level` | `"info"` | Log level (`debug`, `info`, `warn`, `error`) |
 | `--log-format` | `"text"` | Log format (`text`, `json`) |
 | `--openapi-enabled` | `true` | Expose OpenAPI spec and Swagger UI endpoints |
+| `--otel-enabled` | `false` | Enable OpenTelemetry tracing, metrics, and logs |
+| `--otel-endpoint` | `""` | OpenTelemetry OTLP collector endpoint |
+| `--otel-protocol` | `"grpc"` | OpenTelemetry OTLP protocol (`grpc` or `http`) |
+| `--otel-service-name` | `""` | OpenTelemetry `service.name` resource attribute (defaults to `OTEL_SERVICE_NAME` or `gosqlapi`) |
+| `--otel-insecure` | `false` | Disable TLS for OpenTelemetry OTLP exporter |
 | `-v`, `--version` | `false` | Print version and exit |
 
 Subcommands:
@@ -137,6 +143,70 @@ log:
   level: "info"
   format: "text"
 ```
+
+### OpenTelemetry
+
+`gosqlapi` supports OpenTelemetry **traces**, **metrics**, and **logs** over OTLP (`grpc` or `http`/`http/protobuf`), disabled by default (`otel.enabled: false`).
+
+When enabled, it exports:
+- **Traces**: W3C `traceparent` / `baggage` propagation, Fiber v3 HTTP server spans, authorization spans (`auth.authorize`), parameterized SQL client spans (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRANSACTION`), and OpenAPI generation spans (`openapi.generate`). Sensitive tokens, database URLs, and raw parameter values are never recorded on spans.
+- **Metrics**: HTTP server metrics (`http.server.request.duration`, `http.server.request.body.size`, `http.server.response.body.size`, `http.server.active_requests`), SQL client metrics (`db.client.operation.duration`, `db.client.connection.count`), and Go runtime metrics (`go.memory.*`, `go.goroutine.count`, etc.).
+- **Logs & Trace Correlation**: Standard `slog` records automatically include `trace_id` and `span_id` when emitted within an active trace, and are bridged to OTLP logs via `otelslog` when `otel.logs_enabled` is `true`.
+
+Configuration example (YAML) and environment overrides (`GOSQLAPI_OTEL_*` or standard `OTEL_*`):
+
+```yaml
+otel:
+  enabled: true
+  service_name: "gosqlapi"      # or OTEL_SERVICE_NAME / GOSQLAPI_OTEL_SERVICE_NAME
+  protocol: "grpc"              # "grpc" or "http" (also accepts "http/protobuf")
+  endpoint: "127.0.0.1:4317"    # optional; defaults to OTEL_EXPORTER_OTLP_ENDPOINT
+  insecure: true                # disable TLS for local/collector endpoints
+  headers: {}                   # optional OTLP headers (e.g. authorization)
+  sample_ratio: 1.0             # 0.0..1.0 with ParentBased(TraceIDRatioBased)
+  traces_enabled: true
+  metrics_enabled: true
+  logs_enabled: true
+  trace_header: "X-Trace-Id"    # optional response header exposing active trace ID
+```
+
+```sh
+$ GOSQLAPI_OTEL_ENABLED=true GOSQLAPI_OTEL_ENDPOINT=http://localhost:4318 GOSQLAPI_OTEL_PROTOCOL=http gosqlapi
+# or via CLI flags:
+$ gosqlapi --otel-enabled --otel-protocol grpc --otel-endpoint 127.0.0.1:4317 --otel-insecure
+```
+
+#### Testing with Docker Compose (MySQL + Grafana OTel LGTM)
+
+A ready-to-run [docker-compose.yml](docker-compose.yml) and [tests/otel-mysql.yaml](tests/otel-mysql.yaml) stack starts **MySQL 8.4**, **Grafana OTel LGTM** (`grafana/otel-lgtm`), and **gosqlapi**:
+
+```sh
+$ docker compose up --build
+```
+
+Once all services report healthy, exercise the API to generate traces, metrics, and correlated logs:
+
+```sh
+# Initialize MySQL tables and seed sample data + managed tokens
+$ curl -X PATCH http://localhost:8080/test_db/init \
+  -H 'Content-Type: application/json' \
+  -d '{"low": 0, "high": 3}'
+
+# Table CRUD (public_read / public_write)
+$ curl -X GET http://localhost:8080/test_db/test_table
+$ curl -X POST http://localhost:8080/test_db/test_table \
+  -H 'Content-Type: application/json' \
+  -d '{"id": 4, "name": "Delta"}'
+
+# Authenticated table query (managed token)
+$ curl -X GET http://localhost:8080/test_db/token_table \
+  -H 'Authorization: Bearer super'
+
+# Trigger live MySQL OpenAPI introspection
+$ curl -X GET http://localhost:8080/openapi.json
+```
+
+Open Grafana at `http://localhost:3000` (credentials `admin` / `admin`) and explore **Tempo** (traces), **Prometheus/Mimir** (HTTP, DB, and Go runtime metrics), and **Loki** (logs linked by `trace_id`).
 
 ## Change Log
 
@@ -767,7 +837,8 @@ $ db_type=sqlite db_url=./test_db.sqlite3 gosqlapi
 │   ├── database/           # SQL connection manager, CRUD, script exec, introspection
 │   ├── drivers/            # database/sql driver registrations
 │   ├── openapi/            # OpenAPI 3.0.3 generator & embedded Swagger UI
-│   └── server/             # Fiber v3 HTTP/HTTPS server, middleware & handlers
+│   ├── server/             # Fiber v3 HTTP/HTTPS server, middleware & handlers
+│   └── telemetry/          # OpenTelemetry setup, OTLP exporters, and slog trace correlation
 ├── scripts/                # Sample SQL scripts
 ├── tests/                  # Integration database configs
 ├── test-dockers/           # Dockerfiles for integration database testing

@@ -14,7 +14,7 @@ func (s *Server) requestLogger() fiber.Handler {
 		err := c.Next()
 		status := c.Response().StatusCode()
 
-		s.logger.Info("http request",
+		s.logger.InfoContext(c.Context(), "http request",
 			"method", c.Method(),
 			"path", c.Path(),
 			"status", status,

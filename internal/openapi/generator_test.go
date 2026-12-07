@@ -9,6 +9,8 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/elgs/gosqlapi/internal/config"
@@ -347,4 +349,54 @@ func mustMap(t *testing.T, v any) map[string]any {
 	m, ok := v.(map[string]any)
 	require.True(t, ok, "expected map[string]any, got %T", v)
 	return m
+}
+
+func TestGenerator_TelemetrySpan(t *testing.T) {
+	t.Parallel()
+
+	spanExporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExporter))
+	t.Cleanup(func() { _ = tp.Shutdown(t.Context()) })
+
+	cfg := &config.Config{
+		Databases: map[string]*config.DatabaseConfig{
+			"db1": {Type: "sqlite", URL: ":memory:"},
+		},
+		Tables: map[string]*config.TableConfig{
+			"items": {Database: "db1", Name: "ITEMS", PrimaryKey: "ID"},
+		},
+	}
+	require.NoError(t, cfg.Validate())
+
+	mgr := database.NewManager(cfg.Databases, database.WithTracerProvider(tp))
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	db, err := mgr.Get("db1")
+	require.NoError(t, err)
+	conn, err := db.GetConn()
+	require.NoError(t, err)
+	_, err = conn.Exec(`CREATE TABLE ITEMS (ID INTEGER PRIMARY KEY, NAME TEXT)`)
+	require.NoError(t, err)
+
+	gen := NewGenerator(cfg, WithIntrospector(mgr), WithTracerProvider(tp))
+	spec := gen.Generate(t.Context(), "http://127.0.0.1:8080")
+	require.Contains(t, spec.Paths, "/db1/items")
+
+	spans := spanExporter.GetSpans()
+	var sawOpenAPI, sawIntrospect bool
+	var traceID string
+	for _, s := range spans {
+		if traceID == "" {
+			traceID = s.SpanContext.TraceID().String()
+		}
+		assert.Equal(t, traceID, s.SpanContext.TraceID().String())
+		switch s.Name {
+		case "openapi.generate":
+			sawOpenAPI = true
+		case "SELECT ITEMS":
+			sawIntrospect = true
+		}
+	}
+	assert.True(t, sawOpenAPI)
+	assert.True(t, sawIntrospect)
 }

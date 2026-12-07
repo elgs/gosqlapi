@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/elgs/gosqlcrud"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/elgs/gosqlapi/internal/config"
 )
@@ -22,7 +23,7 @@ type ColumnInfo struct {
 
 // IntrospectTable inspects column metadata for table via a zero-row SELECT query.
 // Note: table.Name is validated at config load time via gosqlcrud.ValidIdentifier.
-func (d *Database) IntrospectTable(ctx context.Context, table *config.TableConfig) ([]ColumnInfo, error) {
+func (d *Database) IntrospectTable(ctx context.Context, table *config.TableConfig) (_ []ColumnInfo, err error) {
 	if table == nil {
 		return nil, nil
 	}
@@ -35,11 +36,14 @@ func (d *Database) IntrospectTable(ctx context.Context, table *config.TableConfi
 		return nil, err
 	}
 
-	qCtx, cancel := context.WithTimeout(ctx, introspectionTimeout)
-	defer cancel()
-
 	// table.Name is validated by gosqlcrud.ValidIdentifier.
 	query := fmt.Sprintf("SELECT * FROM %s WHERE 1=0", table.Name) // #nosec G201
+	opCtx, endOp := d.startOp(ctx, "SELECT", table.Name, query, attribute.String("gosqlapi.operation", "introspect"))
+	defer func() { endOp(err) }()
+
+	qCtx, cancel := context.WithTimeout(opCtx, introspectionTimeout)
+	defer cancel()
+
 	rows, err := db.QueryContext(qCtx, query)
 	if err != nil {
 		return nil, fmt.Errorf("introspecting table %q: %w", table.Name, err)

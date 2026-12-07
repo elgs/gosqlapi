@@ -1,0 +1,64 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: test_db
+      MYSQL_USER: test_user
+      MYSQL_PASSWORD: TestPass123!
+      MYSQL_ROOT_PASSWORD: RootPass123!
+    ports:
+      - "13306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-pRootPass123!"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  otel-lgtm:
+    image: grafana/otel-lgtm:latest
+    ports:
+      - "3000:3000"   # Grafana UI
+      - "4317:4317"   # OTLP gRPC receiver
+      - "4318:4318"   # OTLP HTTP receiver
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - lgtm_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3000/api/health || curl -fsS http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  gosqlapi:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["-c", "/app/gosqlapi.yaml"]
+    ports:
+      - "8080:8080"
+    environment:
+      MYSQL_URL: "test_user:TestPass123!@tcp(mysql:3306)/test_db?parseTime=true"
+      GOSQLAPI_OTEL_ENDPOINT: "otel-lgtm:4317"
+    volumes:
+      - ./tests/otel-mysql.yaml:/app/gosqlapi.yaml:ro
+      - ./scripts:/app/scripts:ro
+    depends_on:
+      mysql:
+        condition: service_healthy
+      otel-lgtm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  mysql_data:
+  lgtm_data:

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +27,7 @@ const (
 type Config struct {
 	Web           WebConfig                  `json:"web" yaml:"web" mapstructure:"web"`
 	Log           LogConfig                  `json:"log" yaml:"log" mapstructure:"log"`
+	OTel          OTelConfig                 `json:"otel" yaml:"otel" mapstructure:"otel"`
 	Databases     map[string]*DatabaseConfig `json:"databases" yaml:"databases" mapstructure:"databases"`
 	Scripts       map[string]*ScriptConfig   `json:"scripts" yaml:"scripts" mapstructure:"scripts"`
 	Tables        map[string]*TableConfig    `json:"tables" yaml:"tables" mapstructure:"tables"`
@@ -68,6 +70,21 @@ type OpenAPIConfig struct {
 type LogConfig struct {
 	Level  string `json:"level" yaml:"level" mapstructure:"level"`
 	Format string `json:"format" yaml:"format" mapstructure:"format"`
+}
+
+// OTelConfig configures OpenTelemetry tracing, metrics, and log export.
+type OTelConfig struct {
+	Enabled        bool              `json:"enabled" yaml:"enabled" mapstructure:"enabled"`
+	ServiceName    string            `json:"service_name" yaml:"service_name" mapstructure:"service_name"`
+	Protocol       string            `json:"protocol" yaml:"protocol" mapstructure:"protocol"`
+	Endpoint       string            `json:"endpoint" yaml:"endpoint" mapstructure:"endpoint"`
+	Insecure       bool              `json:"insecure" yaml:"insecure" mapstructure:"insecure"`
+	Headers        map[string]string `json:"headers" yaml:"headers" mapstructure:"headers"`
+	SampleRatio    float64           `json:"sample_ratio" yaml:"sample_ratio" mapstructure:"sample_ratio"`
+	TracesEnabled  bool              `json:"traces_enabled" yaml:"traces_enabled" mapstructure:"traces_enabled"`
+	MetricsEnabled bool              `json:"metrics_enabled" yaml:"metrics_enabled" mapstructure:"metrics_enabled"`
+	LogsEnabled    bool              `json:"logs_enabled" yaml:"logs_enabled" mapstructure:"logs_enabled"`
+	TraceHeader    string            `json:"trace_header" yaml:"trace_header" mapstructure:"trace_header"`
 }
 
 // DatabaseConfig defines a SQL database driver type and connection string.
@@ -147,6 +164,17 @@ func SetDefaults(v *viper.Viper) {
 
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.format", "text")
+
+	v.SetDefault("otel.enabled", false)
+	v.SetDefault("otel.service_name", "")
+	v.SetDefault("otel.protocol", "grpc")
+	v.SetDefault("otel.endpoint", "")
+	v.SetDefault("otel.insecure", false)
+	v.SetDefault("otel.sample_ratio", 1.0)
+	v.SetDefault("otel.traces_enabled", true)
+	v.SetDefault("otel.metrics_enabled", true)
+	v.SetDefault("otel.logs_enabled", true)
+	v.SetDefault("otel.trace_header", "")
 
 	v.SetDefault("cache_tokens", false)
 	v.SetDefault("null_value", nil)
@@ -257,6 +285,9 @@ func (c *Config) Validate() error {
 	if err := c.validateWeb(); err != nil {
 		return err
 	}
+	if err := c.validateOTel(); err != nil {
+		return err
+	}
 	if err := c.validateOpenAPISecurity(); err != nil {
 		return err
 	}
@@ -264,6 +295,31 @@ func (c *Config) Validate() error {
 		return err
 	}
 	return c.validateManagedTokens()
+}
+
+func (c *Config) validateOTel() error {
+	if c.OTel.ServiceName == "" {
+		c.OTel.ServiceName = os.Getenv("OTEL_SERVICE_NAME")
+	}
+	if c.OTel.ServiceName == "" {
+		c.OTel.ServiceName = "gosqlapi"
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(c.OTel.Protocol))
+	switch proto {
+	case "", "grpc":
+		c.OTel.Protocol = "grpc"
+	case "http", "http/protobuf":
+		c.OTel.Protocol = "http"
+	default:
+		return fmt.Errorf("unsupported otel.protocol %q (expected grpc or http)", c.OTel.Protocol)
+	}
+
+	if math.IsNaN(c.OTel.SampleRatio) || c.OTel.SampleRatio < 0 || c.OTel.SampleRatio > 1 {
+		return fmt.Errorf("otel.sample_ratio must be between 0.0 and 1.0, got %v", c.OTel.SampleRatio)
+	}
+
+	return nil
 }
 
 func (c *Config) validateWeb() error {

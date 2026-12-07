@@ -136,3 +136,102 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	assert.Equal(t, "debug", cfg.Log.Level)
 	assert.True(t, cfg.DevMode)
 }
+
+func TestOTelConfig_DefaultsValidationAndEnv(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		t.Parallel()
+
+		cfg, err := LoadFromBytes([]byte(""), "yaml")
+		require.NoError(t, err)
+
+		assert.False(t, cfg.OTel.Enabled)
+		assert.Equal(t, "gosqlapi", cfg.OTel.ServiceName)
+		assert.Equal(t, "grpc", cfg.OTel.Protocol)
+		assert.Empty(t, cfg.OTel.Endpoint)
+		assert.False(t, cfg.OTel.Insecure)
+		assert.InDelta(t, 1.0, cfg.OTel.SampleRatio, 1e-9)
+		assert.True(t, cfg.OTel.TracesEnabled)
+		assert.True(t, cfg.OTel.MetricsEnabled)
+		assert.True(t, cfg.OTel.LogsEnabled)
+		assert.Empty(t, cfg.OTel.TraceHeader)
+	})
+
+	t.Run("http/protobuf protocol normalized", func(t *testing.T) {
+		t.Parallel()
+
+		cfg, err := LoadFromBytes([]byte("otel:\n  enabled: true\n  protocol: http/protobuf\n  sample_ratio: 0.25\n"), "yaml")
+		require.NoError(t, err)
+		assert.True(t, cfg.OTel.Enabled)
+		assert.Equal(t, "http", cfg.OTel.Protocol)
+		assert.InDelta(t, 0.25, cfg.OTel.SampleRatio, 1e-9)
+	})
+
+	t.Run("invalid protocol", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := LoadFromBytes([]byte("otel:\n  protocol: thrift\n"), "yaml")
+		require.Error(t, err)
+	})
+
+	t.Run("invalid sample ratio", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := LoadFromBytes([]byte("otel:\n  sample_ratio: 1.5\n"), "yaml")
+		require.Error(t, err)
+
+		_, err = LoadFromBytes([]byte("otel:\n  sample_ratio: -0.1\n"), "yaml")
+		require.Error(t, err)
+	})
+
+	t.Run("OTEL_SERVICE_NAME fallback", func(t *testing.T) {
+		t.Setenv("OTEL_SERVICE_NAME", "custom-from-otel-env")
+
+		cfg, err := LoadFromBytes([]byte(""), "yaml")
+		require.NoError(t, err)
+		assert.Equal(t, "custom-from-otel-env", cfg.OTel.ServiceName)
+	})
+
+	t.Run("GOSQLAPI_OTEL env overrides", func(t *testing.T) {
+		t.Setenv("GOSQLAPI_OTEL_ENABLED", "true")
+		t.Setenv("GOSQLAPI_OTEL_SERVICE_NAME", "my-sql-api")
+		t.Setenv("GOSQLAPI_OTEL_PROTOCOL", "http")
+		t.Setenv("GOSQLAPI_OTEL_ENDPOINT", "http://localhost:4318")
+		t.Setenv("GOSQLAPI_OTEL_INSECURE", "true")
+		t.Setenv("GOSQLAPI_OTEL_SAMPLE_RATIO", "0.5")
+		t.Setenv("GOSQLAPI_OTEL_LOGS_ENABLED", "false")
+		t.Setenv("GOSQLAPI_OTEL_TRACE_HEADER", "X-Trace-Id")
+
+		cfg, err := LoadFromBytes([]byte(""), "yaml")
+		require.NoError(t, err)
+		assert.True(t, cfg.OTel.Enabled)
+		assert.Equal(t, "my-sql-api", cfg.OTel.ServiceName)
+		assert.Equal(t, "http", cfg.OTel.Protocol)
+		assert.Equal(t, "http://localhost:4318", cfg.OTel.Endpoint)
+		assert.True(t, cfg.OTel.Insecure)
+		assert.InDelta(t, 0.5, cfg.OTel.SampleRatio, 1e-9)
+		assert.True(t, cfg.OTel.TracesEnabled)
+		assert.True(t, cfg.OTel.MetricsEnabled)
+		assert.False(t, cfg.OTel.LogsEnabled)
+		assert.Equal(t, "X-Trace-Id", cfg.OTel.TraceHeader)
+	})
+}
+
+func TestLoad_OTelMySQLConfig(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load(viper.New(), filepath.Join("..", "..", "tests", "otel-mysql.yaml"))
+	require.NoError(t, err)
+
+	assert.True(t, cfg.OTel.Enabled)
+	assert.Equal(t, "gosqlapi", cfg.OTel.ServiceName)
+	assert.Equal(t, "grpc", cfg.OTel.Protocol)
+	assert.Equal(t, "otel-lgtm:4317", cfg.OTel.Endpoint)
+	assert.True(t, cfg.OTel.Insecure)
+	assert.InDelta(t, 1.0, cfg.OTel.SampleRatio, 1e-9)
+	assert.True(t, cfg.OTel.TracesEnabled)
+	assert.True(t, cfg.OTel.MetricsEnabled)
+	assert.True(t, cfg.OTel.LogsEnabled)
+	assert.Equal(t, "X-Trace-Id", cfg.OTel.TraceHeader)
+	require.Contains(t, cfg.Databases, "test_db")
+	assert.Equal(t, "mysql", cfg.Databases["test_db"].Type)
+}

@@ -12,10 +12,15 @@ import (
 
 	"github.com/elgs/gosplitargs"
 	"github.com/elgs/gosqlcrud"
+	"go.opentelemetry.io/otel"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/elgs/gosqlapi/internal/config"
 	"github.com/elgs/gosqlapi/internal/database"
 )
+
+const instrumentationName = "github.com/elgs/gosqlapi/internal/openapi"
 
 const (
 	typeObject                = "object"
@@ -57,11 +62,21 @@ func WithIntrospector(introspector Introspector) Option {
 	}
 }
 
+// WithTracerProvider sets the OpenTelemetry TracerProvider used during spec generation.
+func WithTracerProvider(tp trace.TracerProvider) Option {
+	return func(g *Generator) {
+		if tp != nil {
+			g.tracer = tp.Tracer(instrumentationName, trace.WithSchemaURL(semconv.SchemaURL))
+		}
+	}
+}
+
 // Generator produces OpenAPI 3.0.3 documents from a gosqlapi Config.
 type Generator struct {
 	cfg          *config.Config
 	version      string
 	introspector Introspector
+	tracer       trace.Tracer
 }
 
 // NewGenerator constructs a Generator for cfg.
@@ -69,6 +84,7 @@ func NewGenerator(cfg *config.Config, opts ...Option) *Generator {
 	g := &Generator{
 		cfg:     cfg,
 		version: "dev",
+		tracer:  otel.GetTracerProvider().Tracer(instrumentationName, trace.WithSchemaURL(semconv.SchemaURL)),
 	}
 	for _, opt := range opts {
 		opt(g)
@@ -109,6 +125,9 @@ func OAuth2RedirectPath(docsPath string) string {
 
 // Generate constructs the OpenAPI 3.0.3 specification for the configured databases, tables, and scripts.
 func (g *Generator) Generate(ctx context.Context, serverURL string) *Spec {
+	ctx, span := g.tracer.Start(ctx, "openapi.generate")
+	defer span.End()
+
 	securitySchemes := g.buildSecuritySchemes()
 	privateSec := g.privateSecurity(securitySchemes)
 

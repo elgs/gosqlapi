@@ -22,6 +22,10 @@ web:
             scopes:
               "read:data": "Read records"
               "write:data": "Write records"
+log:
+  level: "info"
+  format: "json"
+
 databases:
   test_db:
     type: sqlite

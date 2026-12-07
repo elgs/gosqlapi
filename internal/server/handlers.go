@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,7 +101,7 @@ func (s *Server) handleObject(c fiber.Ctx) error {
 		return s.writeJSONError(c, http.StatusBadRequest, err.Error())
 	}
 
-	if err := s.authorizer.Authorize(auth.Request{
+	if err := s.authorizer.Authorize(c.Context(), auth.Request{
 		Method:     methodUpper,
 		Token:      token,
 		DatabaseID: databaseID,
@@ -120,7 +121,7 @@ func (s *Server) handleObject(c fiber.Ctx) error {
 	if methodUpper == http.MethodPatch || (methodUpper == http.MethodGet && s.cfg.Tables[objectID] == nil) {
 		result, err = s.executeScript(c, db, objectID, params)
 	} else {
-		result, err = s.executeTable(db, databaseID, objectID, c.Params("key"), methodUpper, params)
+		result, err = s.executeTable(c.Context(), db, databaseID, objectID, c.Params("key"), methodUpper, params)
 	}
 
 	if err != nil {
@@ -171,13 +172,13 @@ func (s *Server) executeScript(c fiber.Ctx, db *database.Database, objectID stri
 	return db.RunExec(c.Context(), statements, params, metaGetter)
 }
 
-func (s *Server) executeTable(db *database.Database, databaseID, objectID, dataID, methodUpper string, params map[string]any) (any, error) {
+func (s *Server) executeTable(ctx context.Context, db *database.Database, databaseID, objectID, dataID, methodUpper string, params map[string]any) (any, error) {
 	table := s.cfg.Tables[objectID]
 	if table == nil {
 		return nil, fmt.Errorf("%w: table %s not found", auth.ErrObjectNotFound, objectID)
 	}
 
-	res, err := db.RunTable(methodUpper, table, dataID, params)
+	res, err := db.RunTable(ctx, methodUpper, table, dataID, params)
 	if err != nil {
 		if errors.Is(err, database.ErrRecordNotFound) {
 			return nil, fmt.Errorf("%w: record %s not found for database %s and object %s", database.ErrRecordNotFound, dataID, databaseID, objectID)
@@ -229,7 +230,7 @@ func (s *Server) handleDomainError(c fiber.Ctx, err error) error {
 
 func (s *Server) writeJSONError(c fiber.Ctx, statusCode int, msg string) error {
 	if statusCode >= http.StatusInternalServerError {
-		s.logger.Error("request failed", "status", statusCode, "error", msg)
+		s.logger.ErrorContext(c.Context(), "request failed", "status", statusCode, "error", msg)
 	}
 
 	return c.Status(statusCode).JSON(fiber.Map{"error": msg})

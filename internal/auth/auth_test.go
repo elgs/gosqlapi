@@ -6,6 +6,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/elgs/gosqlapi/internal/config"
 	"github.com/elgs/gosqlapi/internal/database"
@@ -135,7 +138,7 @@ func TestAuthorizer_StaticTokensAndPublicAccess(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			err := authz.Authorize(tt.req)
+			err := authz.Authorize(t.Context(), tt.req)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				return
@@ -189,14 +192,82 @@ func TestAuthorizer_ManagedTokensAndCache(t *testing.T) {
 
 	// First request populates cache.
 	req := Request{Method: http.MethodGet, Token: "tok1", DatabaseID: "db1", ObjectID: "secret"}
-	require.NoError(t, authz.Authorize(req))
+	require.NoError(t, authz.Authorize(t.Context(), req))
 
 	// Revoke token in DB: cached access still allows until cleared.
 	_, err = conn.Exec(`DELETE FROM TOKENS WHERE TOKEN='tok1'`)
 	require.NoError(t, err)
-	assert.NoError(t, authz.Authorize(req))
+	assert.NoError(t, authz.Authorize(t.Context(), req))
 
 	// Clear cache and verify access is now denied.
 	authz.ClearToken("tok1")
-	require.ErrorIs(t, authz.Authorize(req), ErrAccessDenied)
+	require.ErrorIs(t, authz.Authorize(t.Context(), req), ErrAccessDenied)
+}
+
+func TestAuthorizer_TelemetrySpansAndRedaction(t *testing.T) {
+	t.Parallel()
+
+	spanExporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExporter))
+	t.Cleanup(func() { _ = tp.Shutdown(t.Context()) })
+
+	cfg := &config.Config{
+		Databases: map[string]*config.DatabaseConfig{
+			"db1": {Type: "sqlite", URL: ":memory:"},
+		},
+		Tables: map[string]*config.TableConfig{
+			"secret": {Database: "db1", Name: "SECRET", PrimaryKey: "ID"},
+		},
+		ManagedTokens: &config.ManagedTokensConfig{Database: "db1"},
+		CacheTokens:   true,
+	}
+	require.NoError(t, cfg.Validate())
+
+	mgr := database.NewManager(cfg.Databases, database.WithTracerProvider(tp))
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	db, err := mgr.Get("db1")
+	require.NoError(t, err)
+	conn, err := db.GetConn()
+	require.NoError(t, err)
+	_, err = conn.Exec(`
+		CREATE TABLE TOKENS (
+			TOKEN TEXT NOT NULL,
+			TARGET_DATABASE TEXT NOT NULL,
+			TARGET_OBJECTS TEXT NOT NULL,
+			READ_PRIVATE INT NOT NULL,
+			WRITE_PRIVATE INT NOT NULL,
+			EXEC_PRIVATE INT NOT NULL,
+			ALLOWED_ORIGINS TEXT NOT NULL
+		);
+		INSERT INTO TOKENS VALUES ('super-secret-token', 'db1', 'secret', 1, 0, 0, '*');
+	`)
+	require.NoError(t, err)
+
+	authz, err := NewAuthorizer(cfg, mgr, WithTracerProvider(tp))
+	require.NoError(t, err)
+
+	req := Request{Method: http.MethodGet, Token: "super-secret-token", DatabaseID: "db1", ObjectID: "secret"}
+	require.NoError(t, authz.Authorize(t.Context(), req))
+	require.NoError(t, authz.Authorize(t.Context(), req))
+
+	spans := spanExporter.GetSpans()
+	require.Len(t, spans, 3)
+
+	// Verify DB query span + two auth.authorize spans, and ensure raw token never leaks.
+	var authSpans, dbSpans int
+	for _, s := range spans {
+		for _, attr := range s.Attributes {
+			assert.NotContains(t, attr.Value.AsString(), "super-secret-token")
+		}
+		switch s.Name {
+		case "auth.authorize":
+			authSpans++
+		case "SELECT managed_tokens":
+			dbSpans++
+			assert.Equal(t, trace.SpanKindClient, s.SpanKind)
+		}
+	}
+	assert.Equal(t, 2, authSpans)
+	assert.Equal(t, 1, dbSpans)
 }

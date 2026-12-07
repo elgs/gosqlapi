@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,10 +16,16 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/elgs/gosqlapi/internal/config"
 	_ "github.com/elgs/gosqlapi/internal/drivers"
 	"github.com/elgs/gosqlapi/internal/openapi"
+	"github.com/elgs/gosqlapi/internal/telemetry"
 )
 
 func newTestServer(t *testing.T) *Server {
@@ -448,4 +455,93 @@ tables:
 	assert.Equal(t, http.StatusOK, status)
 	assert.Contains(t, headers.Get("Content-Type"), "text/html")
 	assert.Contains(t, string(body), "swaggerUIRedirectOauth2")
+}
+
+func TestServer_OpenTelemetryEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	spanExporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExporter))
+	t.Cleanup(func() { _ = tp.Shutdown(t.Context()) })
+
+	metricReader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+	t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
+
+	prop := propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
+
+	var logBuf bytes.Buffer
+	logger := slog.New(telemetry.NewTraceContextHandler(slog.NewJSONHandler(&logBuf, nil)))
+
+	cfg, err := config.LoadFromBytes([]byte(`otel:
+  trace_header: X-Trace-Id
+databases:
+  db1:
+    type: sqlite
+    url: ":memory:"
+scripts:
+  init:
+    database: db1
+    sql: "CREATE TABLE ITEMS (ID INTEGER PRIMARY KEY, NAME TEXT); INSERT INTO ITEMS VALUES (1, 'Alpha');"
+    public_exec: true
+tables:
+  items:
+    database: db1
+    name: ITEMS
+    primary_key: ID
+    public_read: true
+`), "yaml")
+	require.NoError(t, err)
+
+	srv, err := New(cfg,
+		WithLogger(logger),
+		WithTracerProvider(tp),
+		WithMeterProvider(mp),
+		WithPropagator(prop),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Shutdown(t.Context()) })
+
+	app := srv.Handler()
+
+	status, _, _ := doRequest(t, app, http.MethodPatch, "/db1/init", "", nil)
+	require.Equal(t, http.StatusOK, status)
+	spanExporter.Reset()
+	logBuf.Reset()
+
+	const incomingTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const incomingTraceparent = "00-" + incomingTraceID + "-00f067aa0ba902b7-01"
+
+	status, headers, body := doRequest(t, app, http.MethodGet, "/db1/items/1", "", map[string]string{
+		"Traceparent": incomingTraceparent,
+	})
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, incomingTraceID, headers.Get("X-Trace-Id"))
+	assert.Contains(t, string(body), "Alpha")
+
+	spans := spanExporter.GetSpans()
+	spanNames := make(map[string]bool, len(spans))
+	for _, s := range spans {
+		assert.Equal(t, incomingTraceID, s.SpanContext.TraceID().String())
+		spanNames[s.Name] = true
+	}
+	assert.True(t, spanNames["GET /:db/:obj/:key"], "expected HTTP server span, got %v", spanNames)
+	assert.True(t, spanNames["auth.authorize"], "expected auth.authorize span, got %v", spanNames)
+	assert.True(t, spanNames["SELECT ITEMS"], "expected SELECT ITEMS span, got %v", spanNames)
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, metricReader.Collect(t.Context(), &rm))
+	metricSet := make(map[string]bool)
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			metricSet[m.Name] = true
+		}
+	}
+	assert.True(t, metricSet["http.server.request.duration"], "expected http.server.request.duration")
+	assert.True(t, metricSet["db.client.operation.duration"], "expected db.client.operation.duration")
+
+	var logEntry map[string]any
+	require.NoError(t, json.Unmarshal(logBuf.Bytes(), &logEntry))
+	assert.Equal(t, incomingTraceID, logEntry["trace_id"])
+	assert.NotEmpty(t, logEntry["span_id"])
 }

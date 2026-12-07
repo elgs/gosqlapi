@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -19,7 +20,10 @@ import (
 	_ "github.com/elgs/gosqlapi/internal/drivers"
 	"github.com/elgs/gosqlapi/internal/openapi"
 	"github.com/elgs/gosqlapi/internal/server"
+	"github.com/elgs/gosqlapi/internal/telemetry"
 )
+
+const otelShutdownTimeout = 10 * time.Second
 
 var (
 	version = "dev"
@@ -70,14 +74,41 @@ func newRootCmd() *cobra.Command {
 				return err
 			}
 
-			logger := newLogger(cfg.Log, cmd.ErrOrStderr())
-			srv, err := server.New(cfg, server.WithLogger(logger), server.WithVersion(version))
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			providers, err := telemetry.Setup(ctx, cfg.OTel, version)
 			if err != nil {
 				return err
 			}
 
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
+			logger := newLogger(cfg.Log, cmd.ErrOrStderr(), providers)
+			defer func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), otelShutdownTimeout)
+				defer cancel()
+				if shutdownErr := providers.Shutdown(shutdownCtx); shutdownErr != nil {
+					logger.Error("shutting down OpenTelemetry", "error", shutdownErr)
+				}
+			}()
+
+			srvOpts := []server.Option{
+				server.WithLogger(logger),
+				server.WithVersion(version),
+			}
+			if cfg.OTel.Enabled {
+				srvOpts = append(srvOpts, server.WithPropagator(providers.Propagator))
+				if cfg.OTel.TracesEnabled {
+					srvOpts = append(srvOpts, server.WithTracerProvider(providers.TracerProvider))
+				}
+				if cfg.OTel.MetricsEnabled {
+					srvOpts = append(srvOpts, server.WithMeterProvider(providers.MeterProvider))
+				}
+			}
+
+			srv, err := server.New(cfg, srvOpts...)
+			if err != nil {
+				return err
+			}
 
 			return srv.Start(ctx)
 		},
@@ -90,6 +121,11 @@ func newRootCmd() *cobra.Command {
 	pflags.String("log-level", "info", "log level (debug, info, warn, error)")
 	pflags.String("log-format", "text", "log format (text, json)")
 	pflags.Bool("openapi-enabled", true, "expose OpenAPI spec and Swagger UI endpoints")
+	pflags.Bool("otel-enabled", false, "enable OpenTelemetry tracing, metrics, and logs")
+	pflags.String("otel-endpoint", "", "OpenTelemetry OTLP collector endpoint")
+	pflags.String("otel-protocol", "grpc", "OpenTelemetry OTLP protocol (grpc or http)")
+	pflags.String("otel-service-name", "", "OpenTelemetry service.name attribute")
+	pflags.Bool("otel-insecure", false, "disable TLS for OpenTelemetry OTLP exporter")
 	rootCmd.Flags().BoolVarP(&showVersion, "version", "v", false, "print version and exit")
 
 	rootCmd.AddCommand(newVersionCmd())
@@ -106,6 +142,11 @@ func bindFlags(v *viper.Viper, cmd *cobra.Command) error {
 		"log.level":           "log-level",
 		"log.format":          "log-format",
 		"web.openapi.enabled": "openapi-enabled",
+		"otel.enabled":        "otel-enabled",
+		"otel.endpoint":       "otel-endpoint",
+		"otel.protocol":       "otel-protocol",
+		"otel.service_name":   "otel-service-name",
+		"otel.insecure":       "otel-insecure",
 	}
 
 	for key, flagName := range bindings {
@@ -189,7 +230,7 @@ func newValidateCmd() *cobra.Command {
 	}
 }
 
-func newLogger(logCfg config.LogConfig, w io.Writer) *slog.Logger {
+func newLogger(logCfg config.LogConfig, w io.Writer, providers *telemetry.Providers) *slog.Logger {
 	level := slog.LevelInfo
 	switch strings.ToLower(logCfg.Level) {
 	case "debug":
@@ -201,8 +242,15 @@ func newLogger(logCfg config.LogConfig, w io.Writer) *slog.Logger {
 	}
 
 	opts := &slog.HandlerOptions{Level: level}
+	var base slog.Handler
 	if strings.EqualFold(logCfg.Format, "json") {
-		return slog.New(slog.NewJSONHandler(w, opts))
+		base = slog.NewJSONHandler(w, opts)
+	} else {
+		base = slog.NewTextHandler(w, opts)
 	}
-	return slog.New(slog.NewTextHandler(w, opts))
+
+	if providers != nil {
+		return slog.New(telemetry.NewLoggerHandler(base, providers.LoggerProvider, providers.LogsEnabled, version))
+	}
+	return slog.New(telemetry.NewTraceContextHandler(base))
 }

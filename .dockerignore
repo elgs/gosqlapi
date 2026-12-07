@@ -1,0 +1,7 @@
+.git
+.github
+bin
+dist
+coverage.out
+coverage.html
+test-dockers

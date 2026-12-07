@@ -2,6 +2,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -13,10 +14,17 @@ import (
 
 	"github.com/elgs/gosplitargs"
 	"github.com/elgs/gosqlcrud"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/elgs/gosqlapi/internal/config"
 	"github.com/elgs/gosqlapi/internal/database"
 )
+
+const instrumentationName = "github.com/elgs/gosqlapi/internal/auth"
 
 var (
 	// ErrAccessDenied is returned when a request lacks valid token or origin authorization.
@@ -35,6 +43,18 @@ type Request struct {
 	Referer    string
 }
 
+// Option configures an Authorizer.
+type Option func(*Authorizer)
+
+// WithTracerProvider sets the OpenTelemetry TracerProvider used by the Authorizer.
+func WithTracerProvider(tp trace.TracerProvider) Option {
+	return func(a *Authorizer) {
+		if tp != nil {
+			a.tracer = tp.Tracer(instrumentationName, trace.WithSchemaURL(semconv.SchemaURL))
+		}
+	}
+}
+
 // Authorizer validates request permissions against static or database-managed tokens.
 type Authorizer struct {
 	tables        map[string]*config.TableConfig
@@ -44,13 +64,14 @@ type Authorizer struct {
 	cacheTokens   bool
 	dbMgr         *database.Manager
 	tokenQuery    string
+	tracer        trace.Tracer
 
 	tokenCache   map[string][]*config.AccessConfig
 	tokenCacheMu sync.RWMutex
 }
 
 // NewAuthorizer constructs an Authorizer and prepares the managed-token SQL query when configured.
-func NewAuthorizer(cfg *config.Config, dbMgr *database.Manager) (*Authorizer, error) {
+func NewAuthorizer(cfg *config.Config, dbMgr *database.Manager, opts ...Option) (*Authorizer, error) {
 	a := &Authorizer{
 		tables:        cfg.Tables,
 		scripts:       cfg.Scripts,
@@ -58,7 +79,12 @@ func NewAuthorizer(cfg *config.Config, dbMgr *database.Manager) (*Authorizer, er
 		managedTokens: cfg.ManagedTokens,
 		cacheTokens:   cfg.CacheTokens,
 		dbMgr:         dbMgr,
+		tracer:        otel.GetTracerProvider().Tracer(instrumentationName, trace.WithSchemaURL(semconv.SchemaURL)),
 		tokenCache:    make(map[string][]*config.AccessConfig),
+	}
+
+	for _, opt := range opts {
+		opt(a)
 	}
 
 	if err := a.buildTokenQuery(); err != nil {
@@ -124,7 +150,21 @@ func (a *Authorizer) buildTokenQuery() error {
 }
 
 // Authorize checks whether req is permitted on the target object.
-func (a *Authorizer) Authorize(req Request) error {
+func (a *Authorizer) Authorize(ctx context.Context, req Request) (err error) {
+	ctx, span := a.tracer.Start(ctx, "auth.authorize",
+		trace.WithAttributes(
+			attribute.String("gosqlapi.database", req.DatabaseID),
+			attribute.String("gosqlapi.object", req.ObjectID),
+		),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	methodUpper := strings.ToUpper(req.Method)
 
 	allowedPublic, err := a.checkPublicAccess(methodUpper, req.DatabaseID, req.ObjectID)
@@ -132,13 +172,16 @@ func (a *Authorizer) Authorize(req Request) error {
 		return err
 	}
 	if allowedPublic {
+		span.SetAttributes(attribute.String("gosqlapi.auth.mode", "public"))
 		return nil
 	}
 
 	if a.managedTokens != nil {
-		return a.authorizeManaged(methodUpper, req)
+		span.SetAttributes(attribute.String("gosqlapi.auth.mode", "managed"))
+		return a.authorizeManaged(ctx, span, methodUpper, req)
 	}
 
+	span.SetAttributes(attribute.String("gosqlapi.auth.mode", "static"))
 	accesses := a.lookupStaticToken(req.Token)
 	if len(accesses) == 0 {
 		return ErrAccessDenied
@@ -170,14 +213,16 @@ func (a *Authorizer) checkPublicAccess(methodUpper, databaseID, objectID string)
 	return false, nil
 }
 
-func (a *Authorizer) authorizeManaged(methodUpper string, req Request) error {
+func (a *Authorizer) authorizeManaged(ctx context.Context, parentSpan trace.Span, methodUpper string, req Request) error {
 	if a.cacheTokens {
 		a.tokenCacheMu.RLock()
 		cached, ok := a.tokenCache[req.Token]
 		a.tokenCacheMu.RUnlock()
 		if ok {
+			parentSpan.SetAttributes(attribute.Bool("gosqlapi.auth.cache_hit", true))
 			return a.hasAccess(methodUpper, cached, req.DatabaseID, req.ObjectID, req.Origin, req.Referer)
 		}
+		parentSpan.SetAttributes(attribute.Bool("gosqlapi.auth.cache_hit", false))
 	}
 
 	managedDB, err := a.dbMgr.Get(a.managedTokens.Database)
@@ -190,9 +235,9 @@ func (a *Authorizer) authorizeManaged(methodUpper string, req Request) error {
 		return err
 	}
 
-	var rows []config.AccessConfig
-	if err := gosqlcrud.QueryToStructs(conn, &rows, a.tokenQuery, req.Token); err != nil {
-		return fmt.Errorf("querying managed tokens: %w", err)
+	rows, err := a.queryManagedTokens(ctx, managedDB, conn, req.Token)
+	if err != nil {
+		return err
 	}
 
 	accesses := make([]*config.AccessConfig, len(rows))
@@ -209,6 +254,41 @@ func (a *Authorizer) authorizeManaged(methodUpper string, req Request) error {
 	}
 
 	return a.hasAccess(methodUpper, accesses, req.DatabaseID, req.ObjectID, req.Origin, req.Referer)
+}
+
+func (a *Authorizer) queryManagedTokens(
+	ctx context.Context,
+	managedDB *database.Database,
+	conn gosqlcrud.DB,
+	token string,
+) (_ []config.AccessConfig, err error) {
+	attrs := []attribute.KeyValue{
+		semconv.DBSystemNameKey.String(string(database.DBSystemName(managedDB.DBType()))),
+		semconv.DBNamespace(a.managedTokens.Database),
+		semconv.DBOperationName("SELECT"),
+		semconv.DBQueryText(a.tokenQuery),
+	}
+	if a.managedTokens.TableName != "" {
+		attrs = append(attrs, semconv.DBCollectionName(a.managedTokens.TableName))
+	}
+
+	_, span := a.tracer.Start(ctx, "SELECT managed_tokens",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attrs...),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
+	var rows []config.AccessConfig
+	if err := gosqlcrud.QueryToStructs(conn, &rows, a.tokenQuery, token); err != nil {
+		return nil, fmt.Errorf("querying managed tokens: %w", err)
+	}
+	return rows, nil
 }
 
 // ClearToken removes a cached managed token entry.
