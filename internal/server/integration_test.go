@@ -15,12 +15,12 @@ import (
 
 func TestDatabaseIntegrationConfigs(t *testing.T) {
 	configs := []string{
-		filepath.Join("..", "..", "tests", "mysql.json"),
-		filepath.Join("..", "..", "tests", "mariadb.json"),
-		filepath.Join("..", "..", "tests", "pgx.json"),
-		filepath.Join("..", "..", "tests", "postgres.json"),
-		filepath.Join("..", "..", "tests", "sqlite.json"),
-		filepath.Join("..", "..", "tests", "sqlserver.json"),
+		filepath.Join("..", "..", "tests", "mysql.yaml"),
+		filepath.Join("..", "..", "tests", "mariadb.yaml"),
+		filepath.Join("..", "..", "tests", "pgx.yaml"),
+		filepath.Join("..", "..", "tests", "postgres.yaml"),
+		filepath.Join("..", "..", "tests", "sqlite.yaml"),
+		filepath.Join("..", "..", "tests", "sqlserver.yaml"),
 	}
 
 	repoRoot := filepath.Join("..", "..")

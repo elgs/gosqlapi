@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"slices"
 	"strings"
 
@@ -17,15 +18,20 @@ import (
 )
 
 const (
-	typeObject    = "object"
-	typeString    = "string"
-	typeInteger   = "integer"
-	paramInQuery  = "query"
-	mediaTypeJSON = "application/json"
+	typeObject                = "object"
+	typeString                = "string"
+	typeInteger               = "integer"
+	paramInQuery              = "query"
+	mediaTypeJSON             = "application/json"
+	defaultSecuritySchemeName = "bearerAuth"
+	defaultOAuth2RedirectPath = "/oauth2-redirect.html"
 )
 
 //go:embed docs.html
 var docsHTMLTemplate string
+
+//go:embed oauth2-redirect.html
+var oauth2RedirectHTML string
 
 // Introspector queries column metadata for a configured table.
 type Introspector interface {
@@ -70,21 +76,42 @@ func NewGenerator(cfg *config.Config, opts ...Option) *Generator {
 	return g
 }
 
-// DocsHTML returns the rendered Swagger UI page pointing at specPath.
-func DocsHTML(title, specPath string) string {
+// DocsHTML returns the rendered Swagger UI page pointing at specPath and oauth2RedirectPath.
+func DocsHTML(title, specPath, oauth2RedirectPath string) string {
 	if title == "" {
 		title = "gosqlapi"
 	}
 	if specPath == "" {
 		specPath = "/openapi.json"
 	}
+	if oauth2RedirectPath == "" {
+		oauth2RedirectPath = defaultOAuth2RedirectPath
+	}
 
 	out := strings.ReplaceAll(docsHTMLTemplate, "{{TITLE}}", title)
-	return strings.ReplaceAll(out, "{{SPEC_PATH}}", specPath)
+	out = strings.ReplaceAll(out, "{{SPEC_PATH}}", specPath)
+	return strings.ReplaceAll(out, "{{OAUTH2_REDIRECT_PATH}}", oauth2RedirectPath)
+}
+
+// OAuth2RedirectHTML returns the Swagger UI OAuth2 redirect handler page.
+func OAuth2RedirectHTML() string {
+	return oauth2RedirectHTML
+}
+
+// OAuth2RedirectPath returns the Swagger UI OAuth2 redirect path alongside docsPath.
+func OAuth2RedirectPath(docsPath string) string {
+	if docsPath == "" {
+		return defaultOAuth2RedirectPath
+	}
+	clean := path.Clean("/" + strings.TrimPrefix(docsPath, "/"))
+	return path.Join(path.Dir(clean), "oauth2-redirect.html")
 }
 
 // Generate constructs the OpenAPI 3.0.3 specification for the configured databases, tables, and scripts.
 func (g *Generator) Generate(ctx context.Context, serverURL string) *Spec {
+	securitySchemes := g.buildSecuritySchemes()
+	privateSec := g.privateSecurity(securitySchemes)
+
 	spec := &Spec{
 		OpenAPI: "3.0.3",
 		Info: Info{
@@ -122,13 +149,7 @@ func (g *Generator) Generate(ctx context.Context, serverURL string) *Spec {
 					AdditionalProperties: true,
 				},
 			},
-			SecuritySchemes: map[string]*SecurityScheme{
-				"bearerAuth": {
-					Type:        "http",
-					Scheme:      "bearer",
-					Description: "Access token provided via Authorization header (Bearer <token> or raw <token>)",
-				},
-			},
+			SecuritySchemes: securitySchemes,
 		},
 	}
 
@@ -150,7 +171,7 @@ func (g *Generator) Generate(ctx context.Context, serverURL string) *Spec {
 	tags = append(tags, Tag{Name: "system", Description: "Service health and cache management endpoints"})
 	spec.Tags = tags
 
-	g.addSystemPaths(spec)
+	g.addSystemPaths(spec, privateSec)
 
 	for _, dbID := range dbIDs {
 		for _, tableID := range tableIDs {
@@ -158,7 +179,7 @@ func (g *Generator) Generate(ctx context.Context, serverURL string) *Spec {
 			if table == nil || (table.Database != "" && table.Database != dbID) {
 				continue
 			}
-			g.addTablePaths(ctx, spec, dbID, tableID, table)
+			g.addTablePaths(ctx, spec, dbID, tableID, table, privateSec)
 		}
 
 		for _, scriptID := range scriptIDs {
@@ -166,7 +187,7 @@ func (g *Generator) Generate(ctx context.Context, serverURL string) *Spec {
 			if script == nil || (script.Database != "" && script.Database != dbID) {
 				continue
 			}
-			g.addScriptPaths(spec, dbID, scriptID, script)
+			g.addScriptPaths(spec, dbID, scriptID, script, privateSec)
 		}
 	}
 
@@ -197,7 +218,7 @@ func (g *Generator) resolveServerURL(serverURL string) string {
 	return ""
 }
 
-func (g *Generator) addSystemPaths(spec *Spec) {
+func (g *Generator) addSystemPaths(spec *Spec, privateSec []map[string][]string) {
 	spec.Paths["/healthz"] = &PathItem{
 		Get: &Operation{
 			Tags:        []string{"system"},
@@ -215,7 +236,7 @@ func (g *Generator) addSystemPaths(spec *Spec) {
 				Tags:        []string{"system"},
 				Summary:     "Clear cached managed token",
 				OperationID: "clearTokenCache",
-				Security:    bearerSecurity(),
+				Security:    privateSec,
 				Responses: map[string]Response{
 					"200": jsonResponse("Token cleared from cache", &Schema{
 						Type: typeObject,
@@ -230,7 +251,7 @@ func (g *Generator) addSystemPaths(spec *Spec) {
 	}
 }
 
-func (g *Generator) addTablePaths(ctx context.Context, spec *Spec, dbID, tableID string, table *config.TableConfig) {
+func (g *Generator) addTablePaths(ctx context.Context, spec *Spec, dbID, tableID string, table *config.TableConfig, privateSec []map[string][]string) {
 	schemaName := sanitizeSchemaName(dbID + "_" + tableID + "_Record")
 	rowSchema, cols := g.buildTableSchema(ctx, dbID, table)
 	spec.Components.Schemas[schemaName] = rowSchema
@@ -241,10 +262,10 @@ func (g *Generator) addTablePaths(ctx context.Context, spec *Spec, dbID, tableID
 
 	var readSec, writeSec []map[string][]string
 	if !table.PublicRead {
-		readSec = bearerSecurity()
+		readSec = privateSec
 	}
 	if !table.PublicWrite {
-		writeSec = bearerSecurity()
+		writeSec = privateSec
 	}
 
 	g.addTableCollectionPath(spec, tag, dbID, tableID, table, cols, recordRef, listSchema, readSec, writeSec)
@@ -373,14 +394,14 @@ func (g *Generator) addTableItemPath(
 	}
 }
 
-func (g *Generator) addScriptPaths(spec *Spec, dbID, scriptID string, script *config.ScriptConfig) {
+func (g *Generator) addScriptPaths(spec *Spec, dbID, scriptID string, script *config.ScriptConfig, privateSec []map[string][]string) {
 	meta := inspectScript(script)
 	tag := "db:" + dbID
 	path := fmt.Sprintf("/%s/%s", dbID, scriptID)
 
 	var sec []map[string][]string
 	if !script.PublicExec {
-		sec = bearerSecurity()
+		sec = privateSec
 	}
 
 	respSchema := buildScriptResponseSchema(meta)
@@ -656,8 +677,101 @@ func effectivePageSize(pageSize int) int {
 	return 100
 }
 
-func bearerSecurity() []map[string][]string {
-	return []map[string][]string{{"bearerAuth": {}}}
+func (g *Generator) buildSecuritySchemes() map[string]*SecurityScheme {
+	schemes := map[string]*SecurityScheme{
+		defaultSecuritySchemeName: {
+			Type:        "http",
+			Scheme:      "bearer",
+			Description: "Access token provided via Authorization header (Bearer <token> or raw <token>)",
+		},
+	}
+
+	for _, name := range sortedKeys(g.cfg.Web.OpenAPI.SecuritySchemes) {
+		sc := g.cfg.Web.OpenAPI.SecuritySchemes[name]
+		if sc == nil {
+			continue
+		}
+		schemes[name] = convertSecurityScheme(sc)
+	}
+
+	return schemes
+}
+
+func convertSecurityScheme(sc *config.SecuritySchemeConfig) *SecurityScheme {
+	return &SecurityScheme{
+		Type:             sc.Type,
+		Description:      sc.Description,
+		Name:             sc.Name,
+		In:               sc.In,
+		Scheme:           sc.Scheme,
+		BearerFormat:     sc.BearerFormat,
+		Flows:            convertOAuthFlows(sc.Flows),
+		OpenIDConnectURL: sc.OpenIDConnectURL,
+	}
+}
+
+func convertOAuthFlows(flows *config.OAuthFlowsConfig) *OAuthFlows {
+	if flows == nil {
+		return nil
+	}
+	return &OAuthFlows{
+		Implicit:          convertOAuthFlow(flows.Implicit),
+		Password:          convertOAuthFlow(flows.Password),
+		ClientCredentials: convertOAuthFlow(flows.ClientCredentials),
+		AuthorizationCode: convertOAuthFlow(flows.AuthorizationCode),
+	}
+}
+
+func convertOAuthFlow(flow *config.OAuthFlowConfig) *OAuthFlow {
+	if flow == nil {
+		return nil
+	}
+	scopes := make(map[string]string, len(flow.Scopes))
+	maps.Copy(scopes, flow.Scopes)
+	return &OAuthFlow{
+		AuthorizationURL: flow.AuthorizationURL,
+		TokenURL:         flow.TokenURL,
+		RefreshURL:       flow.RefreshURL,
+		Scopes:           scopes,
+	}
+}
+
+func (g *Generator) privateSecurity(schemes map[string]*SecurityScheme) []map[string][]string {
+	if len(g.cfg.Web.OpenAPI.Security) > 0 {
+		return cloneSecurityRequirements(g.cfg.Web.OpenAPI.Security)
+	}
+
+	names := make([]string, 0, len(schemes))
+	if _, ok := schemes[defaultSecuritySchemeName]; ok {
+		names = append(names, defaultSecuritySchemeName)
+	}
+	for _, name := range sortedKeys(schemes) {
+		if name != defaultSecuritySchemeName {
+			names = append(names, name)
+		}
+	}
+
+	out := make([]map[string][]string, 0, len(names))
+	for _, name := range names {
+		out = append(out, map[string][]string{name: {}})
+	}
+	return out
+}
+
+func cloneSecurityRequirements(reqs []map[string][]string) []map[string][]string {
+	out := make([]map[string][]string, 0, len(reqs))
+	for _, req := range reqs {
+		cloned := make(map[string][]string, len(req))
+		for name, scopes := range req {
+			if len(scopes) == 0 {
+				cloned[name] = []string{}
+				continue
+			}
+			cloned[name] = slices.Clone(scopes)
+		}
+		out = append(out, cloned)
+	}
+	return out
 }
 
 func refSchema(name string) *Schema {

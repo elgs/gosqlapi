@@ -46,9 +46,18 @@ func (s *Server) handleOpenAPIYAML(c fiber.Ctx) error {
 }
 
 func (s *Server) handleOpenAPIDocs(c fiber.Ctx) error {
-	html := openapi.DocsHTML(s.cfg.Web.OpenAPI.Title, s.cfg.Web.OpenAPI.SpecPath)
+	html := openapi.DocsHTML(
+		s.cfg.Web.OpenAPI.Title,
+		s.cfg.Web.OpenAPI.SpecPath,
+		openapi.OAuth2RedirectPath(s.cfg.Web.OpenAPI.DocsPath),
+	)
 	c.Set(fiber.HeaderContentType, "text/html; charset=utf-8")
 	return c.Status(http.StatusOK).SendString(html)
+}
+
+func (s *Server) handleOpenAPIOAuth2Redirect(c fiber.Ctx) error {
+	c.Set(fiber.HeaderContentType, "text/html; charset=utf-8")
+	return c.Status(http.StatusOK).SendString(openapi.OAuth2RedirectHTML())
 }
 
 func (s *Server) handleClearTokens(c fiber.Ctx) error {

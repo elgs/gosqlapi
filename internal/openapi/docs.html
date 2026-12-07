@@ -16,6 +16,7 @@
       window.onload = function () {
         window.ui = SwaggerUIBundle({
           url: "{{SPEC_PATH}}",
+          oauth2RedirectUrl: window.location.origin + "{{OAUTH2_REDIRECT_PATH}}",
           dom_id: "#swagger-ui",
           deepLinking: true,
           presets: [SwaggerUIBundle.presets.apis]

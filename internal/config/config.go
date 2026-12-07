@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -52,13 +53,15 @@ type WebConfig struct {
 
 // OpenAPIConfig configures OpenAPI spec generation and Swagger UI endpoints.
 type OpenAPIConfig struct {
-	Enabled     bool   `json:"enabled" yaml:"enabled" mapstructure:"enabled"`
-	Title       string `json:"title" yaml:"title" mapstructure:"title"`
-	Description string `json:"description" yaml:"description" mapstructure:"description"`
-	SpecPath    string `json:"spec_path" yaml:"spec_path" mapstructure:"spec_path"`
-	YAMLPath    string `json:"yaml_path" yaml:"yaml_path" mapstructure:"yaml_path"`
-	DocsPath    string `json:"docs_path" yaml:"docs_path" mapstructure:"docs_path"`
-	ServerURL   string `json:"server_url" yaml:"server_url" mapstructure:"server_url"`
+	Enabled         bool                             `json:"enabled" yaml:"enabled" mapstructure:"enabled"`
+	Title           string                           `json:"title" yaml:"title" mapstructure:"title"`
+	Description     string                           `json:"description" yaml:"description" mapstructure:"description"`
+	SpecPath        string                           `json:"spec_path" yaml:"spec_path" mapstructure:"spec_path"`
+	YAMLPath        string                           `json:"yaml_path" yaml:"yaml_path" mapstructure:"yaml_path"`
+	DocsPath        string                           `json:"docs_path" yaml:"docs_path" mapstructure:"docs_path"`
+	ServerURL       string                           `json:"server_url" yaml:"server_url" mapstructure:"server_url"`
+	SecuritySchemes map[string]*SecuritySchemeConfig `json:"security_schemes,omitempty" yaml:"security_schemes,omitempty" mapstructure:"-"`
+	Security        []map[string][]string            `json:"security,omitempty" yaml:"security,omitempty" mapstructure:"-"`
 }
 
 // LogConfig configures structured logging via log/slog.
@@ -167,7 +170,21 @@ func Load(v *viper.Viper, configPath string) (*Config, error) {
 		return nil, err
 	}
 
-	return decodeAndValidate(v)
+	var (
+		rawData   []byte
+		rawFormat string
+	)
+	if usedFile := v.ConfigFileUsed(); usedFile != "" {
+		// #nosec G304 -- path was already resolved and read by Viper
+		data, err := os.ReadFile(usedFile)
+		if err != nil {
+			return nil, fmt.Errorf("reading config file %q: %w", usedFile, err)
+		}
+		rawData = data
+		rawFormat = strings.TrimPrefix(strings.ToLower(filepath.Ext(usedFile)), ".")
+	}
+
+	return decodeAndValidate(v, rawData, rawFormat)
 }
 
 func readConfigFile(v *viper.Viper, configPath string) error {
@@ -204,10 +221,10 @@ func LoadFromBytes(data []byte, format string) (*Config, error) {
 		return nil, fmt.Errorf("reading %s config: %w", format, err)
 	}
 
-	return decodeAndValidate(v)
+	return decodeAndValidate(v, data, format)
 }
 
-func decodeAndValidate(v *viper.Viper) (*Config, error) {
+func decodeAndValidate(v *viper.Viper, rawData []byte, rawFormat string) (*Config, error) {
 	var cfg Config
 	decodeHook := viper.DecodeHook(mapstructure.ComposeDecodeHookFunc(
 		mapstructure.StringToTimeDurationHookFunc(),
@@ -216,6 +233,12 @@ func decodeAndValidate(v *viper.Viper) (*Config, error) {
 
 	if err := v.Unmarshal(&cfg, decodeHook); err != nil {
 		return nil, fmt.Errorf("unmarshaling config: %w", err)
+	}
+
+	if len(rawData) > 0 {
+		if err := overlayRawOpenAPISecurity(&cfg.Web.OpenAPI, rawData, rawFormat); err != nil {
+			return nil, err
+		}
 	}
 
 	if strings.EqualFold(os.Getenv("env"), "dev") {
@@ -232,6 +255,9 @@ func decodeAndValidate(v *viper.Viper) (*Config, error) {
 // Validate normalizes defaults and verifies all identifiers and TLS settings.
 func (c *Config) Validate() error {
 	if err := c.validateWeb(); err != nil {
+		return err
+	}
+	if err := c.validateOpenAPISecurity(); err != nil {
 		return err
 	}
 	if err := c.validateTables(); err != nil {

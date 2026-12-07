@@ -21,45 +21,45 @@ func TestLoadFromBytes_Identifiers(t *testing.T) {
 		wantErr bool
 	}{
 		{
+			name:    "valid yaml config",
+			format:  "yaml",
+			input:   "web:\n  http_addr: 127.0.0.1:9090\ntables:\n  t:\n    database: d\n    name: users\n    primary_key: uid\n    exported_columns: [a, b]\n",
+			wantErr: false,
+		},
+		{
 			name:    "valid json config",
 			format:  "json",
 			input:   `{"tables": {"t": {"database": "d", "name": "users", "exported_columns": ["a", "b"]}}}`,
 			wantErr: false,
 		},
 		{
-			name:    "valid yaml config",
-			format:  "yaml",
-			input:   "web:\n  http_addr: 127.0.0.1:9090\ntables:\n  t:\n    database: d\n    name: users\n    primary_key: uid\n",
-			wantErr: false,
-		},
-		{
 			name:    "bad table name",
-			format:  "json",
-			input:   `{"tables": {"t": {"database": "d", "name": "users; DROP TABLE users"}}}`,
+			format:  "yaml",
+			input:   "tables:\n  t:\n    database: d\n    name: \"users; DROP TABLE users\"\n",
 			wantErr: true,
 		},
 		{
 			name:    "bad primary key",
-			format:  "json",
-			input:   `{"tables": {"t": {"database": "d", "name": "users", "primary_key": "id--"}}}`,
+			format:  "yaml",
+			input:   "tables:\n  t:\n    database: d\n    name: users\n    primary_key: \"id--\"\n",
 			wantErr: true,
 		},
 		{
 			name:    "bad exported column",
-			format:  "json",
-			input:   `{"tables": {"t": {"database": "d", "name": "users", "exported_columns": ["a", "b c"]}}}`,
+			format:  "yaml",
+			input:   "tables:\n  t:\n    database: d\n    name: users\n    exported_columns: [a, \"b c\"]\n",
 			wantErr: true,
 		},
 		{
 			name:    "bad managed tokens identifier",
-			format:  "json",
-			input:   `{"managed_tokens": {"database": "d", "table_name": "TOKENS; DROP TABLE x"}}`,
+			format:  "yaml",
+			input:   "managed_tokens:\n  database: d\n  table_name: \"TOKENS; DROP TABLE x\"\n",
 			wantErr: true,
 		},
 		{
 			name:    "https without cert and key",
-			format:  "json",
-			input:   `{"web": {"https_addr": ":8443"}}`,
+			format:  "yaml",
+			input:   "web:\n  https_addr: \":8443\"\n",
 			wantErr: true,
 		},
 	}
@@ -80,11 +80,11 @@ func TestLoadFromBytes_Identifiers(t *testing.T) {
 	}
 }
 
-func TestLoad_ExistingRepoJSON(t *testing.T) {
+func TestLoad_ExistingRepoYAML(t *testing.T) {
 	t.Parallel()
 
 	v := viper.New()
-	cfg, err := Load(v, filepath.Join("..", "..", "gosqlapi.json"))
+	cfg, err := Load(v, filepath.Join("..", "..", "gosqlapi.yaml"))
 	require.NoError(t, err)
 
 	assert.Equal(t, "127.0.0.1:8080", cfg.Web.HTTPAddr)
@@ -103,7 +103,7 @@ func TestLoad_ExplicitMissingConfig(t *testing.T) {
 	t.Parallel()
 
 	v := viper.New()
-	_, err := Load(v, filepath.Join(t.TempDir(), "missing.json"))
+	_, err := Load(v, filepath.Join(t.TempDir(), "missing.yaml"))
 	require.Error(t, err)
 }
 

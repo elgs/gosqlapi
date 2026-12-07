@@ -1,0 +1,64 @@
+web:
+  http_addr: "127.0.0.1:8080"
+  cors: true
+  http_headers:
+    abc: "123"
+  openapi:
+    enabled: true
+    title: "gosqlapi"
+    description: "Auto-generated REST API from SQL databases"
+    spec_path: "/openapi.json"
+    yaml_path: "/openapi.yaml"
+    docs_path: "/docs"
+    server_url: ""
+    security_schemes:
+      oauth2Auth:
+        type: "oauth2"
+        description: "OAuth2 Authorization Code flow"
+        flows:
+          authorization_code:
+            authorization_url: "https://auth.example.com/oauth/authorize"
+            token_url: "https://auth.example.com/oauth/token"
+            scopes:
+              "read:data": "Read records"
+              "write:data": "Write records"
+databases:
+  test_db:
+    type: sqlite
+    url: ":memory:"
+
+scripts:
+  init:
+    database: test_db
+    path: scripts/init.sql
+    public_exec: true
+  metadata:
+    database: test_db
+    path: scripts/metadata.sql
+  list_tables:
+    database: test_db
+    sql: "SELECT name FROM sqlite_master WHERE type='table' and name like 'TEST_GOSQLAPI%' ORDER BY name"
+    public_exec: true
+  list_columns:
+    database: test_db
+    sql: "SELECT * FROM PRAGMA_TABLE_INFO(?table_name?)"
+    public_exec: true
+
+tables:
+  test_table:
+    database: test_db
+    name: TEST_GOSQLAPI
+    exported_columns:
+      - NAME
+    public_read: true
+    public_write: true
+  token_table:
+    database: test_db
+    name: TEST_GOSQLAPI_TOKENS
+    show_total: true
+
+managed_tokens:
+  database: test_db
+  query_path: scripts/token_query.sql
+
+null_value: "NULL"

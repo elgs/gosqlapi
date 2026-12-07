@@ -25,7 +25,7 @@ func newTestServer(t *testing.T) *Server {
 	t.Helper()
 
 	repoRoot := filepath.Join("..", "..")
-	cfg, err := config.Load(viper.New(), filepath.Join(repoRoot, "gosqlapi.json"))
+	cfg, err := config.Load(viper.New(), filepath.Join(repoRoot, "gosqlapi.yaml"))
 	require.NoError(t, err)
 
 	for _, sc := range cfg.Scripts {
@@ -388,4 +388,64 @@ func TestServer_ClearTokenCache(t *testing.T) {
 		"Authorization": "Bearer t1",
 	})
 	assert.Equal(t, http.StatusUnauthorized, status)
+}
+
+func TestServer_OpenAPICustomSecurityAndOAuth2Redirect(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := config.LoadFromBytes([]byte(`web:
+  openapi:
+    enabled: true
+    title: oauth-server
+    docs_path: /api/docs
+    security_schemes:
+      oauth2Auth:
+        type: oauth2
+        flows:
+          authorization_code:
+            authorization_url: https://auth.example.com/authorize
+            token_url: https://auth.example.com/token
+            scopes:
+              User.Read: Read user
+databases:
+  db1:
+    type: sqlite
+    url: ":memory:"
+tables:
+  items:
+    database: db1
+    name: ITEMS
+    primary_key: ID
+`), "yaml")
+	require.NoError(t, err)
+
+	srv, err := New(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Shutdown(t.Context()) })
+
+	app := srv.Handler()
+
+	status, _, body := doRequest(t, app, http.MethodGet, "/openapi.json", "", nil)
+	assert.Equal(t, http.StatusOK, status)
+	var spec openapi.Spec
+	require.NoError(t, json.Unmarshal(body, &spec))
+	require.Contains(t, spec.Components.SecuritySchemes, "bearerAuth")
+	require.Contains(t, spec.Components.SecuritySchemes, "oauth2Auth")
+	oauthScheme := spec.Components.SecuritySchemes["oauth2Auth"]
+	require.NotNil(t, oauthScheme.Flows)
+	require.NotNil(t, oauthScheme.Flows.AuthorizationCode)
+	assert.Equal(t, "Read user", oauthScheme.Flows.AuthorizationCode.Scopes["User.Read"])
+
+	status, _, body = doRequest(t, app, http.MethodGet, "/openapi.yaml", "", nil)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Contains(t, string(body), "authorizationCode:")
+
+	status, _, body = doRequest(t, app, http.MethodGet, "/api/docs", "", nil)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Contains(t, string(body), "/api/oauth2-redirect.html")
+
+	status, headers, body := doRequest(t, app, http.MethodGet, "/api/oauth2-redirect.html", "", nil)
+	assert.Equal(t, http.StatusOK, status)
+	assert.Contains(t, headers.Get("Content-Type"), "text/html")
+	assert.Contains(t, string(body), "swaggerUIRedirectOauth2")
 }

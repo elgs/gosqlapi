@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
@@ -19,7 +20,7 @@ func TestGenerator_RepoConfigAndLiveIntrospection(t *testing.T) {
 	t.Parallel()
 
 	repoRoot := filepath.Join("..", "..")
-	cfg, err := config.Load(viper.New(), filepath.Join(repoRoot, "gosqlapi.json"))
+	cfg, err := config.Load(viper.New(), filepath.Join(repoRoot, "gosqlapi.yaml"))
 	require.NoError(t, err)
 
 	// Point relative script paths to repo root for test execution.
@@ -152,4 +153,198 @@ func TestGenerator_CollisionAndSecretsRedaction(t *testing.T) {
 	raw := string(jsonBytes)
 	assert.NotContains(t, raw, "secretpass")
 	assert.NotContains(t, raw, "super-secret-token-value")
+}
+
+func TestGenerator_CustomSecuritySchemesAndOAuth2AuthorizationCode(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{
+		Web: config.WebConfig{
+			OpenAPI: config.OpenAPIConfig{
+				Enabled: true,
+				Title:   "oauth-api",
+				SecuritySchemes: map[string]*config.SecuritySchemeConfig{
+					"oauth2Auth": {
+						Type:        "oauth2",
+						Description: "OAuth2 Authorization Code",
+						Flows: &config.OAuthFlowsConfig{
+							AuthorizationCode: &config.OAuthFlowConfig{
+								AuthorizationURL: "https://auth.example.com/oauth/authorize",
+								TokenURL:         "https://auth.example.com/oauth/token",
+								RefreshURL:       "https://auth.example.com/oauth/refresh",
+								Scopes: map[string]string{
+									"User.Read": "Read user profile",
+								},
+							},
+						},
+					},
+					"oauthEmptyScopes": {
+						Type: "oauth2",
+						Flows: &config.OAuthFlowsConfig{
+							ClientCredentials: &config.OAuthFlowConfig{
+								TokenURL: "https://auth.example.com/oauth/token",
+							},
+						},
+					},
+				},
+			},
+		},
+		Databases: map[string]*config.DatabaseConfig{
+			"appdb": {Type: "sqlite", URL: ":memory:"},
+		},
+		Tables: map[string]*config.TableConfig{
+			"private_tbl": {Database: "appdb", Name: "PRIVATE_TBL", PrimaryKey: "ID"},
+			"public_tbl":  {Database: "appdb", Name: "PUBLIC_TBL", PrimaryKey: "ID", PublicRead: true, PublicWrite: true},
+		},
+		Scripts: map[string]*config.ScriptConfig{
+			"private_sc": {Database: "appdb", SQL: "SELECT 1", PublicExec: false},
+			"public_sc":  {Database: "appdb", SQL: "SELECT 1", PublicExec: true},
+		},
+		CacheTokens: true,
+	}
+
+	spec := NewGenerator(cfg).Generate(t.Context(), "")
+
+	// Default bearerAuth is preserved alongside custom schemes.
+	require.Contains(t, spec.Components.SecuritySchemes, "bearerAuth")
+	require.Contains(t, spec.Components.SecuritySchemes, "oauth2Auth")
+	require.Contains(t, spec.Components.SecuritySchemes, "oauthEmptyScopes")
+
+	oauthScheme := spec.Components.SecuritySchemes["oauth2Auth"]
+	require.NotNil(t, oauthScheme.Flows)
+	require.NotNil(t, oauthScheme.Flows.AuthorizationCode)
+	assert.Equal(t, "https://auth.example.com/oauth/authorize", oauthScheme.Flows.AuthorizationCode.AuthorizationURL)
+	assert.Equal(t, "https://auth.example.com/oauth/token", oauthScheme.Flows.AuthorizationCode.TokenURL)
+	assert.Equal(t, "https://auth.example.com/oauth/refresh", oauthScheme.Flows.AuthorizationCode.RefreshURL)
+	assert.Equal(t, map[string]string{"User.Read": "Read user profile"}, oauthScheme.Flows.AuthorizationCode.Scopes)
+
+	// Private endpoints attach all schemes as OR alternatives in deterministic order.
+	wantSec := []map[string][]string{
+		{"bearerAuth": {}},
+		{"oauth2Auth": {}},
+		{"oauthEmptyScopes": {}},
+	}
+	assert.Equal(t, wantSec, spec.Paths["/.clear-tokens"].Post.Security)
+	assert.Equal(t, wantSec, spec.Paths["/appdb/private_tbl"].Get.Security)
+	assert.Equal(t, wantSec, spec.Paths["/appdb/private_tbl"].Post.Security)
+	assert.Equal(t, wantSec, spec.Paths["/appdb/private_tbl/{key}"].Put.Security)
+	assert.Equal(t, wantSec, spec.Paths["/appdb/private_sc"].Patch.Security)
+	assert.Equal(t, wantSec, spec.Paths["/appdb/private_sc"].Get.Security)
+
+	// Public endpoints remain unauthenticated.
+	assert.Empty(t, spec.Paths["/healthz"].Get.Security)
+	assert.Empty(t, spec.Paths["/appdb/public_tbl"].Get.Security)
+	assert.Empty(t, spec.Paths["/appdb/public_tbl"].Post.Security)
+	assert.Empty(t, spec.Paths["/appdb/public_sc"].Patch.Security)
+
+	// JSON marshaling emits OpenAPI 3.0.3 camelCase keys and non-null empty scopes object.
+	jsonBytes, err := spec.MarshalJSONBytes()
+	require.NoError(t, err)
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(jsonBytes, &raw))
+	components := mustMap(t, raw["components"])
+	secSchemes := mustMap(t, components["securitySchemes"])
+	emptyScopesScheme := mustMap(t, secSchemes["oauthEmptyScopes"])
+	emptyFlows := mustMap(t, emptyScopesScheme["flows"])
+	ccFlow := mustMap(t, emptyFlows["clientCredentials"])
+	assert.Equal(t, map[string]any{}, ccFlow["scopes"])
+
+	// YAML marshaling preserves authorizationCode and scopes.
+	yamlBytes, err := spec.MarshalYAMLBytes()
+	require.NoError(t, err)
+	assert.Contains(t, string(yamlBytes), "authorizationCode:")
+	assert.Contains(t, string(yamlBytes), "authorizationUrl: https://auth.example.com/oauth/authorize")
+	assert.Contains(t, string(yamlBytes), "User.Read: Read user profile")
+}
+
+func TestGenerator_SecuritySchemeOverrideAndAllTypes(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{
+		Web: config.WebConfig{
+			OpenAPI: config.OpenAPIConfig{
+				Enabled: true,
+				SecuritySchemes: map[string]*config.SecuritySchemeConfig{
+					"bearerAuth": {
+						Type:         "http",
+						Scheme:       "bearer",
+						BearerFormat: "JWT",
+						Description:  "Custom JWT bearer",
+					},
+					"apiKeyAuth": {
+						Type: "apiKey",
+						Name: "X-API-Key",
+						In:   "header",
+					},
+					"oidcAuth": {
+						Type:             "openIdConnect",
+						OpenIDConnectURL: "https://auth.example.com/.well-known/openid-configuration",
+					},
+					"oauthMulti": {
+						Type: "oauth2",
+						Flows: &config.OAuthFlowsConfig{
+							Implicit: &config.OAuthFlowConfig{
+								AuthorizationURL: "https://auth.example.com/implicit",
+								Scopes:           map[string]string{"read": "Read"},
+							},
+							Password: &config.OAuthFlowConfig{
+								TokenURL: "https://auth.example.com/token",
+								Scopes:   map[string]string{"write": "Write"},
+							},
+						},
+					},
+				},
+				Security: []map[string][]string{
+					{"oauthMulti": {"read"}},
+					{"bearerAuth": {}, "apiKeyAuth": {}},
+				},
+			},
+		},
+		Databases: map[string]*config.DatabaseConfig{
+			"appdb": {Type: "sqlite", URL: ":memory:"},
+		},
+		Tables: map[string]*config.TableConfig{
+			"items": {Database: "appdb", Name: "ITEMS", PrimaryKey: "ID"},
+		},
+	}
+
+	spec := NewGenerator(cfg).Generate(t.Context(), "")
+
+	bearer := spec.Components.SecuritySchemes["bearerAuth"]
+	require.NotNil(t, bearer)
+	assert.Equal(t, "JWT", bearer.BearerFormat)
+	assert.Equal(t, "Custom JWT bearer", bearer.Description)
+
+	assert.Equal(t, "header", spec.Components.SecuritySchemes["apiKeyAuth"].In)
+	assert.Equal(t, "https://auth.example.com/.well-known/openid-configuration", spec.Components.SecuritySchemes["oidcAuth"].OpenIDConnectURL)
+	assert.Equal(t, "https://auth.example.com/implicit", spec.Components.SecuritySchemes["oauthMulti"].Flows.Implicit.AuthorizationURL)
+	assert.Equal(t, "https://auth.example.com/token", spec.Components.SecuritySchemes["oauthMulti"].Flows.Password.TokenURL)
+
+	wantSec := []map[string][]string{
+		{"oauthMulti": {"read"}},
+		{"bearerAuth": {}, "apiKeyAuth": {}},
+	}
+	assert.Equal(t, wantSec, spec.Paths["/appdb/items"].Get.Security)
+}
+
+func TestDocsHTMLAndOAuth2RedirectPath(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "/oauth2-redirect.html", OAuth2RedirectPath(""))
+	assert.Equal(t, "/oauth2-redirect.html", OAuth2RedirectPath("/docs"))
+	assert.Equal(t, "/oauth2-redirect.html", OAuth2RedirectPath("/docs/"))
+	assert.Equal(t, "/api/oauth2-redirect.html", OAuth2RedirectPath("/api/docs"))
+
+	html := DocsHTML("My API", "/spec.json", "/api/oauth2-redirect.html")
+	assert.Contains(t, html, "My API - OpenAPI Docs")
+	assert.Contains(t, html, `url: "/spec.json"`)
+	assert.Contains(t, html, `oauth2RedirectUrl: window.location.origin + "/api/oauth2-redirect.html"`)
+	assert.Contains(t, OAuth2RedirectHTML(), "swaggerUIRedirectOauth2")
+}
+
+func mustMap(t *testing.T, v any) map[string]any {
+	t.Helper()
+	m, ok := v.(map[string]any)
+	require.True(t, ok, "expected map[string]any, got %T", v)
+	return m
 }

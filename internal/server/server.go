@@ -127,6 +127,7 @@ func (s *Server) buildFiberApp() *fiber.App {
 		app.Get(s.cfg.Web.OpenAPI.SpecPath, s.handleOpenAPIJSON)
 		app.Get(s.cfg.Web.OpenAPI.YAMLPath, s.handleOpenAPIYAML)
 		app.Get(s.cfg.Web.OpenAPI.DocsPath, s.handleOpenAPIDocs)
+		app.Get(openapi.OAuth2RedirectPath(s.cfg.Web.OpenAPI.DocsPath), s.handleOpenAPIOAuth2Redirect)
 	}
 
 	app.Post("/.clear-tokens", s.handleClearTokens)

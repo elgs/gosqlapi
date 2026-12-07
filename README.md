@@ -73,11 +73,11 @@ Subcommands:
 
 ```sh
 # Validate configuration and SQL identifiers
-$ gosqlapi validate -c gosqlapi.json
+$ gosqlapi validate -c gosqlapi.yaml
 
 # Generate and print the OpenAPI 3.0.3 specification (json or yaml)
-$ gosqlapi openapi -c gosqlapi.json --format json
-$ gosqlapi openapi -c gosqlapi.json --format yaml
+$ gosqlapi openapi -c gosqlapi.yaml --format json
+$ gosqlapi openapi -c gosqlapi.yaml --format yaml
 
 # Print build version, commit, and build date
 $ gosqlapi version
@@ -90,13 +90,14 @@ When `web.openapi.enabled` is `true` (the default), `gosqlapi` dynamically gener
 - `GET /openapi.json` — OpenAPI 3.0.3 JSON specification
 - `GET /openapi.yaml` — OpenAPI 3.0.3 YAML specification
 - `GET /docs` — Embedded Swagger UI
+- `GET /oauth2-redirect.html` — Swagger UI OAuth2 redirect handler (served alongside `docs_path`)
 - `GET /healthz` — Service health check endpoint
 
 How the OpenAPI generator discovers your API:
 
 - **Tables**: Generates collection (`GET`, `POST`) and item (`GET`, `PUT`, `DELETE`) operations, `.page_size`/`.offset`/`.order_by`/`.show_total` parameters, and performs best-effort live column type introspection (`SELECT * FROM <table> WHERE 1=0`) to populate property schemas and query filter parameters.
 - **Scripts**: Parses SQL scripts to extract user `?param?` inputs (ignoring internal `!metadata!` parameters) and `-- @label:` exported response properties. Exposes `PATCH /{db}/{script}` and, when no table shares the same object name, `GET /{db}/{script}`.
-- **Security**: Marks private endpoints with `bearerAuth` and omits database URLs, credentials, raw SQL, and configured tokens from the generated spec.
+- **Security**: Includes the built-in `bearerAuth` HTTP bearer scheme by default and supports custom OpenAPI 3.0.3 schemes under `web.openapi.security_schemes` (`oauth2` with `authorization_code`/`implicit`/`password`/`client_credentials` flows, `apiKey`, `http`, `openIdConnect`, accepting either `snake_case` or OpenAPI `camelCase` keys). Configured schemes are kept alongside `bearerAuth` (or override it if named `bearerAuth`) and automatically attached as OR alternatives to private endpoints unless overridden by `web.openapi.security`. Database URLs, credentials, raw SQL, and configured tokens are omitted from the generated spec.
 
 Full `web` and `log` configuration example (YAML):
 
@@ -116,6 +117,22 @@ web:
     yaml_path: "/openapi.yaml"
     docs_path: "/docs"
     server_url: ""
+    security_schemes:
+      oauth2Auth:
+        type: "oauth2"
+        description: "OAuth2 Authorization Code flow"
+        flows:
+          authorization_code:
+            authorization_url: "https://auth.example.com/oauth/authorize"
+            token_url: "https://auth.example.com/oauth/token"
+            refresh_url: "https://auth.example.com/oauth/refresh"
+            scopes:
+              "read:data": "Read records"
+              "write:data": "Write records"
+    # Optional override for private operation security requirements:
+    # security:
+    #   - bearerAuth: []
+    #   - oauth2Auth: ["read:data"]
 log:
   level: "info"
   format: "text"
@@ -810,7 +827,7 @@ After=network.target
 
 [Service]
 WorkingDirectory=/home/user/gosqlapi/
-ExecStart=/usr/local/bin/gosqlapi -c /home/user/gosqlapi/gosqlapi.json
+ExecStart=/usr/local/bin/gosqlapi -c /home/user/gosqlapi/gosqlapi.yaml
 
 [Install]
 WantedBy=default.target

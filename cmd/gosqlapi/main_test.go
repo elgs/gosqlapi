@@ -15,7 +15,7 @@ import (
 func TestCLI_Commands(t *testing.T) {
 	t.Parallel()
 
-	cfgPath := filepath.Join("..", "..", "gosqlapi.json")
+	cfgPath := filepath.Join("..", "..", "gosqlapi.yaml")
 
 	t.Run("version subcommand", func(t *testing.T) {
 		t.Parallel()
